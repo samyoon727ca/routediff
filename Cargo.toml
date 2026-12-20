@@ -1,0 +1,7 @@
+[package]
+name = "routediff"
+version = "0.1.0"
+edition = "2021"
+description = "[Council] RouteDiff — replay-verified request diffs for ingress-nginx → Gateway API migrations"
+
+[dependencies]
