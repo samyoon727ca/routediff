@@ -419,6 +419,8 @@ No fault may produce exit 0, or exit 1 through an accidental proof.
 
 Nothing else is deferrable without owner approval.
 
+**One-time PR1 split exception (owner-approved).** As a one-time exception to the six-PR limit, PR1 is split into four ordered slices (`1a-i`, `1a-ii`, `1b`, `1c`), with nothing deferred from PR1's scope. Each PR1 slice must add fewer than 400 non-test `src/` lines as measured by `scripts/loc-delta.sh`, with no 800-total-line cap; if any PR1 slice still exceeds 400 non-test `src/` lines, it may be split again without a new ruling. PR2–PR6 keep their original single-PR scope, merge gates, overflow rule, and caps.
+
 | PR | Deliverable | Merge gate |
 |---|---|---|
 | 1 | CLI skeleton (`inventory`, `pack fetch/verify`), YAML spans, resource graph, selection, influence classes, `runtime.lock` with resolved digests, frozen fixtures and expected tables, `check` and `pack-smoke` CI, `loc-delta.sh` | T-INV, T-SPAN, T-SMOKE; a tampered digest fails closed |

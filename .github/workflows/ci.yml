@@ -13,14 +13,30 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
-  test:
+  check:
     # Private repos: setting the CI_RUNS_ON variable to foreman-ci runs this on Foreman's host (docs/local-ci.md).
     runs-on: ${{ vars.CI_RUNS_ON || 'ubuntu-latest' }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy, rustfmt
-      - run: cargo fmt --check
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test
+      - name: Check formatting
+        run: cargo fmt --check
+      - name: Run clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Run tests
+        run: cargo test --locked
+      - name: Verify build-info reports zero active mutations
+        run: |
+          set -euo pipefail
+          out="$(cargo run --locked -- --build-info)"
+          printf '%s\n' "$out"
+          printf '%s\n' "$out" | grep -qx 'mutations: none'
+          out_rel="$(cargo run --locked --release -- --build-info)"
+          printf '%s\n' "$out_rel"
+          printf '%s\n' "$out_rel" | grep -qx 'mutations: none'
+      - name: Check non-test src/ line cap
+        run: scripts/loc-delta.sh
