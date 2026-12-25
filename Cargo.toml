@@ -4,4 +4,19 @@ version = "0.1.0"
 edition = "2021"
 description = "[Council] RouteDiff — replay-verified request diffs for ingress-nginx → Gateway API migrations"
 
+[features]
+default = []
+mutation-casefold = []
+mutation-segment = []
+mutation-offset = []
+mutation-fidelity = []
+mutation-stale = []
+mutation-re2 = []
+
 [dependencies]
+saphyr = { version = "0.4", default-features = false }
+saphyr-parser = "0.4"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.11"
+walkdir = "2"
