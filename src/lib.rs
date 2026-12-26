@@ -12,20 +12,31 @@ pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
+#[cfg(not(debug_assertions))]
+#[cfg(any(
+    feature = "mutation-casefold",
+    feature = "mutation-segment",
+    feature = "mutation-offset",
+    feature = "mutation-fidelity",
+    feature = "mutation-stale",
+    feature = "mutation-re2",
+))]
+compile_error!("mutation-* features are forbidden in release builds");
+
 /// Returns compile-time active `mutation-*` features (empty in default/release builds).
 pub fn active_mutations() -> &'static [&'static str] {
     &[
-        #[cfg(feature = "mutation-casefold")]
+        #[cfg(all(debug_assertions, feature = "mutation-casefold"))]
         "mutation-casefold",
-        #[cfg(feature = "mutation-segment")]
+        #[cfg(all(debug_assertions, feature = "mutation-segment"))]
         "mutation-segment",
-        #[cfg(feature = "mutation-offset")]
+        #[cfg(all(debug_assertions, feature = "mutation-offset"))]
         "mutation-offset",
-        #[cfg(feature = "mutation-fidelity")]
+        #[cfg(all(debug_assertions, feature = "mutation-fidelity"))]
         "mutation-fidelity",
-        #[cfg(feature = "mutation-stale")]
+        #[cfg(all(debug_assertions, feature = "mutation-stale"))]
         "mutation-stale",
-        #[cfg(feature = "mutation-re2")]
+        #[cfg(all(debug_assertions, feature = "mutation-re2"))]
         "mutation-re2",
     ]
 }

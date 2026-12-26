@@ -26,7 +26,7 @@ jobs:
       - name: Check formatting
         run: cargo fmt --check
       - name: Run clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
       - name: Run tests
         run: cargo test --locked
       - name: Verify build-info reports zero active mutations
@@ -34,6 +34,9 @@ jobs:
           build_info="$(cargo run --locked -- --build-info)"
           printf '%s\n' "$build_info"
           printf '%s\n' "$build_info" | grep -qx 'mutations: none'
+          release_info="$(cargo run --release --locked -- --build-info)"
+          printf '%s\n' "$release_info"
+          printf '%s\n' "$release_info" | grep -qx 'mutations: none'
       - name: Enforce non-test src/ line cap
         env:
           EVENT_NAME: ${{ github.event_name }}

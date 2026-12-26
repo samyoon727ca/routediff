@@ -1,4 +1,5 @@
 use std::ffi::OsString;
+use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -9,8 +10,53 @@ fn routediff_bin() -> Command {
     Command::new(env!("CARGO_BIN_EXE_routediff"))
 }
 
+fn expected_mutations() -> Vec<&'static str> {
+    #[allow(unused_mut)]
+    let mut active = Vec::new();
+    #[cfg(all(debug_assertions, feature = "mutation-casefold"))]
+    active.push("mutation-casefold");
+    #[cfg(all(debug_assertions, feature = "mutation-segment"))]
+    active.push("mutation-segment");
+    #[cfg(all(debug_assertions, feature = "mutation-offset"))]
+    active.push("mutation-offset");
+    #[cfg(all(debug_assertions, feature = "mutation-fidelity"))]
+    active.push("mutation-fidelity");
+    #[cfg(all(debug_assertions, feature = "mutation-stale"))]
+    active.push("mutation-stale");
+    #[cfg(all(debug_assertions, feature = "mutation-re2"))]
+    active.push("mutation-re2");
+    active
+}
+
+fn expected_mutations_line() -> String {
+    let active = expected_mutations();
+    if active.is_empty() {
+        "mutations: none".to_string()
+    } else {
+        format!("mutations: {}", active.join(","))
+    }
+}
+
+struct TempTargetDir(PathBuf);
+
+impl TempTargetDir {
+    fn new(label: &str) -> Self {
+        let dir =
+            std::env::temp_dir().join(format!("routediff-cli-{label}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp target dir");
+        Self(dir)
+    }
+}
+
+impl Drop for TempTargetDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 #[test]
-fn build_info_exits_zero_with_no_mutations() {
+fn build_info_exits_zero_with_expected_mutations() {
     let out = routediff_bin()
         .arg("--build-info")
         .output()
@@ -18,11 +64,128 @@ fn build_info_exits_zero_with_no_mutations() {
     assert_eq!(out.status.code(), Some(0));
     assert!(out.stderr.is_empty(), "unexpected stderr: {:?}", out.stderr);
     let stdout = String::from_utf8(out.stdout).expect("UTF-8 stdout");
+    let expected = expected_mutations();
+    assert_eq!(routediff::active_mutations(), expected.as_slice());
     assert_eq!(
         stdout,
+        format!(
+            "routediff {}\n{}\n",
+            routediff::version(),
+            expected_mutations_line()
+        )
+    );
+
+    #[cfg(not(any(
+        feature = "mutation-casefold",
+        feature = "mutation-segment",
+        feature = "mutation-offset",
+        feature = "mutation-fidelity",
+        feature = "mutation-stale",
+        feature = "mutation-re2",
+    )))]
+    {
+        assert!(routediff::active_mutations().is_empty());
+        assert!(stdout.contains("mutations: none\n"));
+    }
+}
+
+#[test]
+fn release_forbids_mutations_and_debug_reports_selected_mutations() {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let target = TempTargetDir::new("profile-check");
+
+    // 1. Ordinary release build succeeds and reports zero active mutations.
+    let rel_ok = Command::new(&cargo)
+        .current_dir(&manifest_dir)
+        .env("CARGO_TARGET_DIR", &target.0)
+        .args([
+            "run",
+            "--release",
+            "--locked",
+            "--offline",
+            "--",
+            "--build-info",
+        ])
+        .output()
+        .expect("run release --build-info");
+    assert!(
+        rel_ok.status.success(),
+        "ordinary release --build-info failed: {}",
+        String::from_utf8_lossy(&rel_ok.stderr)
+    );
+    let rel_stdout = String::from_utf8(rel_ok.stdout).expect("UTF-8 release stdout");
+    assert_eq!(
+        rel_stdout,
         format!("routediff {}\nmutations: none\n", routediff::version())
     );
-    assert!(routediff::active_mutations().is_empty());
+
+    // 2. Release build with any mutation-* feature must fail to compile.
+    for feat in [
+        "mutation-casefold",
+        "mutation-segment",
+        "mutation-offset",
+        "mutation-fidelity",
+        "mutation-stale",
+        "mutation-re2",
+    ] {
+        let rel_bad = Command::new(&cargo)
+            .current_dir(&manifest_dir)
+            .env("CARGO_TARGET_DIR", &target.0)
+            .args([
+                "check",
+                "--release",
+                "--locked",
+                "--offline",
+                "--features",
+                feat,
+            ])
+            .output()
+            .expect("check release with mutation feature");
+        assert!(
+            !rel_bad.status.success(),
+            "release build with --features {feat} unexpectedly succeeded"
+        );
+        let stderr = String::from_utf8_lossy(&rel_bad.stderr);
+        assert!(
+            stderr.contains("mutation-* features are forbidden in release builds"),
+            "unexpected stderr for release --features {feat}: {stderr}"
+        );
+    }
+
+    // 3. Debug build with explicitly enabled mutation features reports them positively.
+    for (features, expected) in [
+        ("mutation-casefold", "mutations: mutation-casefold"),
+        (
+            "mutation-casefold,mutation-re2",
+            "mutations: mutation-casefold,mutation-re2",
+        ),
+    ] {
+        let dbg_mut = Command::new(&cargo)
+            .current_dir(&manifest_dir)
+            .env("CARGO_TARGET_DIR", &target.0)
+            .args([
+                "run",
+                "--locked",
+                "--offline",
+                "--features",
+                features,
+                "--",
+                "--build-info",
+            ])
+            .output()
+            .expect("run debug --build-info with mutation feature");
+        assert!(
+            dbg_mut.status.success(),
+            "debug --features {features} failed: {}",
+            String::from_utf8_lossy(&dbg_mut.stderr)
+        );
+        let stdout = String::from_utf8(dbg_mut.stdout).expect("UTF-8 debug stdout");
+        assert_eq!(
+            stdout,
+            format!("routediff {}\n{expected}\n", routediff::version())
+        );
+    }
 }
 
 #[test]
@@ -186,5 +349,5 @@ fn non_utf8_cli_args_exit_64_without_panicking() {
     );
     assert_eq!(code, ExitCode::Equivalent);
     assert!(stderr.is_empty());
-    assert!(String::from_utf8_lossy(&stdout).contains("mutations: none"));
+    assert!(String::from_utf8_lossy(&stdout).contains(&expected_mutations_line()));
 }

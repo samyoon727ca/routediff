@@ -311,3 +311,525 @@ fn fail_closed_on_malformed_diff_headers_and_git_failures() {
     let bad_limit = run_script_stdin(&["--limit", "0", "--stdin"], "");
     assert_eq!(bad_limit.status.code(), Some(2));
 }
+
+#[test]
+fn raw_strings_and_rust_lexical_constructs_regression() {
+    // Reviewer's exact 400-line raw-string probe: r#""/*"# followed by 399 constants.
+    let mut raw_400 = String::from("pub const S: &str = r#\"\"/*\"#;\n");
+    for i in 0..399 {
+        raw_400.push_str(&format!("pub const C{i}: usize = {i};\n"));
+    }
+
+    let repo = TempRepo::new("raw-string-400");
+    repo.write_file("src/raw.rs", &raw_400);
+    repo.git(&["add", "src/raw.rs"]);
+    repo.git(&["commit", "-m", "400 lines starting with raw string"]);
+
+    let git_out = run_script(repo.path(), &["HEAD~1", "HEAD"]);
+    assert_eq!(
+        git_out.status.code(),
+        Some(1),
+        "400-line raw-string file must fail cap; stdout={}, stderr={}",
+        String::from_utf8_lossy(&git_out.stdout),
+        String::from_utf8_lossy(&git_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&git_out.stderr).contains("400 non-test src/ lines added"),
+        "stderr={}",
+        String::from_utf8_lossy(&git_out.stderr)
+    );
+
+    // Same 400-line probe via --stdin must also fail with 400 lines.
+    let mut stdin_diff = String::from(
+        "diff --git a/src/raw.rs b/src/raw.rs\nnew file mode 100644\nindex 0000000..1234567\n--- /dev/null\n+++ b/src/raw.rs\n@@ -0,0 +1,400 @@\n",
+    );
+    for line in raw_400.lines() {
+        stdin_diff.push('+');
+        stdin_diff.push_str(line);
+        stdin_diff.push('\n');
+    }
+    let stdin_out = run_script_stdin(&["--stdin"], &stdin_diff);
+    assert_eq!(
+        stdin_out.status.code(),
+        Some(1),
+        "stdin raw-string 400-line probe must fail cap; stdout={}, stderr={}",
+        String::from_utf8_lossy(&stdin_out.stdout),
+        String::from_utf8_lossy(&stdin_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&stdin_out.stderr).contains("400 non-test src/ lines added"),
+        "stderr={}",
+        String::from_utf8_lossy(&stdin_out.stderr)
+    );
+
+    // Additional Rust lexical constructs: 0-hash raw, multi-hash raw, br#, cr#,
+    // multiline raw & normal strings, raw identifiers, lifetimes, char/byte literals, /*/.
+    let lex_repo = TempRepo::new("rust-lexer-edge");
+    lex_repo.write_file(
+        "src/lex.rs",
+        concat!(
+            "pub const R0: &str = r\"/*\";\n",                            // 1
+            "pub const R2: &str = r##\"\"# \"/*\" \"##;\n",               // 2
+            "pub const BR: &[u8] = br#\"/*\"#;\n",                        // 3
+            "pub const CR: &std::ffi::CStr = cr##\"\"/*\"##;\n",          // 4
+            "pub const ML: &str = r#\"\n",                                // 5
+            "/* inside multiline raw string\n",                           // 6
+            "\n",                                                         // blank inside raw -> 0
+            "// also inside raw string\n",                                // 7
+            "\"#;\n",                                                     // 8
+            "pub const NL: &str = \"hello \\\n",                          // 9
+            "/* inside multiline normal string\n",                        // 10
+            "\";\n",                                                      // 11
+            "pub fn f<'a, 'de>(x: &'a str, _y: &'de str) -> &'a str {\n", // 12
+            "    let r#type = '\"';\n",                                   // 13
+            "    let bq = b'\"';\n",                                      // 14
+            "    let esc = '\\\"';\n",                                    // 15
+            "    let u = '\\u{22}';\n",                                   // 16
+            "    let _ = (r#type, bq, esc, u);\n",                        // 17
+            "    /*/\n", // unclosed block comment -> 0
+            "    still inside block comment /* nested */\n", // 0
+            "    */ x\n", // 18 (code after */)
+            "}\n",       // 19
+        ),
+    );
+    lex_repo.git(&["add", "src/lex.rs"]);
+    lex_repo.git(&["commit", "-m", "lexical edge cases"]);
+
+    let lex_out = run_script(lex_repo.path(), &["HEAD~1", "HEAD"]);
+    assert_eq!(
+        lex_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&lex_out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&lex_out.stdout);
+    assert!(
+        stdout.contains("19 non-test src/ lines added"),
+        "expected 19 code lines, got stdout={stdout}"
+    );
+}
+
+#[test]
+fn comments_crossing_hunk_boundaries_and_existing_block_comments() {
+    // 1. Reviewer's exact two-hunk block-comment probe: opener before unchanged line,
+    // 398 comment body lines + closing delimiter after unchanged line -> 0 code lines.
+    let repo = TempRepo::new("hunk-comment");
+    repo.write_file("src/lib.rs", "pub fn existing() {}\n");
+    repo.git(&["add", "src/lib.rs"]);
+    repo.git(&["commit", "-m", "base"]);
+
+    let mut wrapped = String::from("/*\npub fn existing() {}\n");
+    for i in 0..398 {
+        wrapped.push_str(&format!("comment body line {i}\n"));
+    }
+    wrapped.push_str("*/\n");
+    repo.write_file("src/lib.rs", &wrapped);
+    repo.git(&["add", "src/lib.rs"]);
+    repo.git(&["commit", "-m", "wrap existing line in block comment"]);
+
+    let out = run_script(repo.path(), &["HEAD~1", "HEAD"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "comment crossing hunk boundaries must pass; stdout={}, stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("0 non-test src/ lines added"),
+        "stdout={}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+
+    // Also verify the same two-hunk diff via --stdin.
+    let raw = repo.git(&[
+        "-c",
+        "diff.noprefix=false",
+        "diff",
+        "--no-color",
+        "--unified=0",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "HEAD~1",
+        "HEAD",
+    ]);
+    let stdin_out = run_script_stdin(&["--stdin"], &String::from_utf8_lossy(&raw.stdout));
+    assert_eq!(
+        stdin_out.status.code(),
+        Some(0),
+        "stdin two-hunk block comment must pass; stdout={}, stderr={}",
+        String::from_utf8_lossy(&stdin_out.stdout),
+        String::from_utf8_lossy(&stdin_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&stdin_out.stdout).contains("0 non-test src/ lines added"),
+        "stdout={}",
+        String::from_utf8_lossy(&stdin_out.stdout)
+    );
+
+    // 2. Additions inserted deep inside an existing block comment (far from /* and */).
+    let mut existing_block = String::from("/*\n");
+    for i in 0..20 {
+        existing_block.push_str(&format!("existing comment {i}\n"));
+    }
+    let split_idx = existing_block.len();
+    for i in 20..40 {
+        existing_block.push_str(&format!("existing comment {i}\n"));
+    }
+    existing_block.push_str("*/\npub fn kept() {}\n");
+    repo.write_file("src/existing_comment.rs", &existing_block);
+    repo.git(&["add", "src/existing_comment.rs"]);
+    repo.git(&["commit", "-m", "add existing block comment"]);
+
+    let mut inserted = existing_block[..split_idx].to_string();
+    for i in 0..400 {
+        inserted.push_str(&format!("added comment body {i}\n"));
+    }
+    inserted.push_str(&existing_block[split_idx..]);
+    repo.write_file("src/existing_comment.rs", &inserted);
+
+    // Working-tree check before committing
+    let wt_out = run_script(repo.path(), &["HEAD"]);
+    assert_eq!(
+        wt_out.status.code(),
+        Some(0),
+        "working-tree additions inside existing block comment must pass; stderr={}",
+        String::from_utf8_lossy(&wt_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&wt_out.stdout).contains("0 non-test src/ lines added"),
+        "stdout={}",
+        String::from_utf8_lossy(&wt_out.stdout)
+    );
+
+    // Committed check
+    repo.git(&["add", "src/existing_comment.rs"]);
+    repo.git(&["commit", "-m", "add lines inside existing block comment"]);
+    let rev_out = run_script(repo.path(), &["HEAD~1", "HEAD"]);
+    assert_eq!(
+        rev_out.status.code(),
+        Some(0),
+        "committed additions inside existing block comment must pass; stderr={}",
+        String::from_utf8_lossy(&rev_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&rev_out.stdout).contains("0 non-test src/ lines added"),
+        "stdout={}",
+        String::from_utf8_lossy(&rev_out.stdout)
+    );
+
+    // 3. Opposite check: additions deep inside an existing multiline raw string ARE code,
+    // even if those lines look like `//` or `/*` comments.
+    let mut existing_raw = String::from("pub const DOC: &str = r#\"\n");
+    for i in 0..20 {
+        existing_raw.push_str(&format!("header {i}\n"));
+    }
+    let raw_split = existing_raw.len();
+    for i in 20..40 {
+        existing_raw.push_str(&format!("footer {i}\n"));
+    }
+    existing_raw.push_str("\"#;\n");
+    repo.write_file("src/existing_raw.rs", &existing_raw);
+    repo.git(&["add", "src/existing_raw.rs"]);
+    repo.git(&["commit", "-m", "add existing multiline raw string"]);
+
+    let mut raw_inserted = existing_raw[..raw_split].to_string();
+    for i in 0..400 {
+        raw_inserted.push_str(&format!("// not a comment {i}\n"));
+    }
+    raw_inserted.push_str(&existing_raw[raw_split..]);
+    repo.write_file("src/existing_raw.rs", &raw_inserted);
+    repo.git(&["add", "src/existing_raw.rs"]);
+    repo.git(&["commit", "-m", "add 400 lines inside raw string"]);
+
+    let raw_fail = run_script(repo.path(), &["HEAD~1", "HEAD"]);
+    assert_eq!(
+        raw_fail.status.code(),
+        Some(1),
+        "additions inside multiline raw string must be counted; stdout={}, stderr={}",
+        String::from_utf8_lossy(&raw_fail.stdout),
+        String::from_utf8_lossy(&raw_fail.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&raw_fail.stderr).contains("400 non-test src/ lines added"),
+        "stderr={}",
+        String::from_utf8_lossy(&raw_fail.stderr)
+    );
+
+    // 4. --stdin with unified context (-U3) where context line opens `/*` before added line.
+    let ctx_diff = concat!(
+        "diff --git a/src/ctx.rs b/src/ctx.rs\n",
+        "index 1111111..2222222 100644\n",
+        "--- a/src/ctx.rs\n",
+        "+++ b/src/ctx.rs\n",
+        "@@ -1,3 +1,4 @@\n",
+        " /*\n",
+        "+pub fn actually_a_comment() {}\n",
+        " existing comment\n",
+        " */\n",
+    );
+    let ctx_out = run_script_stdin(&["--stdin"], ctx_diff);
+    assert_eq!(
+        ctx_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&ctx_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&ctx_out.stdout).contains("0 non-test src/ lines added"),
+        "stdout={}",
+        String::from_utf8_lossy(&ctx_out.stdout)
+    );
+}
+
+#[test]
+fn rejects_truncated_headers_and_allows_complete_metadata_only_records() {
+    let truncated_cases = [
+        // Bare diff --git at EOF
+        "diff --git a/src/lib.rs b/src/lib.rs\n",
+        // diff --git + index at EOF (no patch)
+        "diff --git a/src/lib.rs b/src/lib.rs\nindex 1234567..89abcde 100644\n",
+        // Bare diff --git followed by another valid file record
+        "diff --git a/src/a.rs b/src/a.rs\ndiff --git a/src/b.rs b/src/b.rs\n--- /dev/null\n+++ b/src/b.rs\n@@ -0,0 +1,1 @@\n+fn b() {}\n",
+        // diff --git + index followed by another valid file record
+        "diff --git a/src/a.rs b/src/a.rs\nindex 1234567..89abcde 100644\ndiff --git a/src/b.rs b/src/b.rs\n--- /dev/null\n+++ b/src/b.rs\n@@ -0,0 +1,1 @@\n+fn b() {}\n",
+        // new file mode without index or patch
+        "diff --git a/src/new.rs b/src/new.rs\nnew file mode 100644\n",
+        // new file mode with non-empty blob hash and no patch
+        "diff --git a/src/new.rs b/src/new.rs\nnew file mode 100644\nindex 0000000..1234567\n",
+        // deleted file mode without index or patch
+        "diff --git a/src/del.rs b/src/del.rs\ndeleted file mode 100644\n",
+        // deleted file mode with non-empty blob hash and no patch
+        "diff --git a/src/del.rs b/src/del.rs\ndeleted file mode 100644\nindex 1234567..0000000\n",
+        // old mode without new mode
+        "diff --git a/src/lib.rs b/src/lib.rs\nold mode 100644\n",
+        // identical old mode and new mode
+        "diff --git a/src/lib.rs b/src/lib.rs\nold mode 100644\nnew mode 100644\n",
+        // mode change + index without patch
+        "diff --git a/src/lib.rs b/src/lib.rs\nold mode 100644\nnew mode 100755\nindex 1234567..89abcde\n",
+        // rename missing rename to
+        "diff --git a/src/a.rs b/src/b.rs\nsimilarity index 100%\nrename from src/a.rs\n",
+        // non-100% rename without patch
+        "diff --git a/src/a.rs b/src/b.rs\nsimilarity index 80%\nrename from src/a.rs\nrename to src/b.rs\n",
+        // dissimilarity index without patch
+        "diff --git a/src/lib.rs b/src/lib.rs\nold mode 100644\nnew mode 100755\ndissimilarity index 50%\n",
+    ];
+
+    for (idx, bad) in truncated_cases.iter().enumerate() {
+        let out = run_script_stdin(&["--stdin"], bad);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "truncated case {idx} must exit 2; stdout={}, stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // Complete metadata-only records must still be accepted with 0 lines.
+    let valid_metadata = concat!(
+        "diff --git a/src/chmod.rs b/src/chmod.rs\n",
+        "old mode 100644\n",
+        "new mode 100755\n",
+        "diff --git a/src/empty_new.rs b/src/empty_new.rs\n",
+        "new file mode 100644\n",
+        "index 0000000..e69de29\n",
+        "diff --git a/src/empty_del.rs b/src/empty_del.rs\n",
+        "deleted file mode 100644\n",
+        "index e69de29..0000000\n",
+        "diff --git a/src/a.rs b/src/b.rs\n",
+        "similarity index 100%\n",
+        "rename from src/a.rs\n",
+        "rename to src/b.rs\n",
+    );
+    let ok = run_script_stdin(&["--stdin"], valid_metadata);
+    assert_eq!(
+        ok.status.code(),
+        Some(0),
+        "valid metadata-only diff must pass; stderr={}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&ok.stdout).contains("0 non-test src/ lines added"),
+        "stdout={}",
+        String::from_utf8_lossy(&ok.stdout)
+    );
+}
+
+#[test]
+fn rejects_contradictory_paths_between_diff_header_and_body() {
+    let contradictory_cases = [
+        // Reviewer's exact probe: diff --git names b/src/lib.rs, +++ names b/docs/lib.rs
+        "diff --git a/src/lib.rs b/src/lib.rs\nindex 1111111..2222222 100644\n--- a/src/lib.rs\n+++ b/docs/lib.rs\n@@ -1,0 +2,1 @@\n+pub fn hidden() {}\n",
+        // Contradictory --- source path
+        "diff --git a/src/lib.rs b/src/lib.rs\nindex 1111111..2222222 100644\n--- a/docs/lib.rs\n+++ b/src/lib.rs\n@@ -1,0 +2,1 @@\n+pub fn x() {}\n",
+        // Creation with mismatched +++ path
+        "diff --git a/src/lib.rs b/src/lib.rs\nnew file mode 100644\nindex 0000000..1234567\n--- /dev/null\n+++ b/docs/lib.rs\n@@ -0,0 +1,1 @@\n+pub fn hidden() {}\n",
+        // Differing diff --git paths without rename/copy headers
+        "diff --git a/src/a.rs b/src/b.rs\n--- a/src/a.rs\n+++ b/src/b.rs\n@@ -1,0 +2,1 @@\n+pub fn x() {}\n",
+        // rename from contradicts diff --git source
+        "diff --git a/src/a.rs b/src/b.rs\nsimilarity index 100%\nrename from src/other.rs\nrename to src/b.rs\n",
+        // rename to contradicts diff --git destination
+        "diff --git a/src/a.rs b/src/b.rs\nsimilarity index 100%\nrename from src/a.rs\nrename to src/other.rs\n",
+        // new file mode with non-/dev/null ---
+        "diff --git a/src/lib.rs b/src/lib.rs\nnew file mode 100644\nindex 0000000..1234567\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -0,0 +1,1 @@\n+pub fn x() {}\n",
+        // deleted file mode with non-/dev/null +++
+        "diff --git a/src/lib.rs b/src/lib.rs\ndeleted file mode 100644\nindex 1234567..0000000\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,1 +0,0 @@\n-pub fn x() {}\n",
+        // Binary header destination contradicts diff --git
+        "diff --git a/src/blob.bin b/src/blob.bin\nnew file mode 100644\nindex 0000000..1234567\nBinary files /dev/null and b/fixtures/blob.bin differ\n",
+    ];
+
+    for (idx, bad) in contradictory_cases.iter().enumerate() {
+        let out = run_script_stdin(&["--stdin"], bad);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "contradictory case {idx} must exit 2; stdout={}, stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // Legitimate creation, deletion, and counted-to-counted rename with edit pass accurately.
+    let valid_patch = concat!(
+        "diff --git a/src/created.rs b/src/created.rs\n",
+        "new file mode 100644\n",
+        "index 0000000..1234567\n",
+        "--- /dev/null\n",
+        "+++ b/src/created.rs\n",
+        "@@ -0,0 +1,1 @@\n",
+        "+pub fn created() {}\n",
+        "diff --git a/src/removed.rs b/src/removed.rs\n",
+        "deleted file mode 100644\n",
+        "index 1234567..0000000\n",
+        "--- a/src/removed.rs\n",
+        "+++ /dev/null\n",
+        "@@ -1,1 +0,0 @@\n",
+        "-pub fn removed() {}\n",
+        "diff --git a/src/old_mod.rs b/src/new_mod.rs\n",
+        "similarity index 75%\n",
+        "rename from src/old_mod.rs\n",
+        "rename to src/new_mod.rs\n",
+        "index 1111111..2222222 100644\n",
+        "--- a/src/old_mod.rs\n",
+        "+++ b/src/new_mod.rs\n",
+        "@@ -1,0 +2,1 @@\n",
+        "+pub fn extra() {}\n",
+    );
+    let ok = run_script_stdin(&["--stdin"], valid_patch);
+    assert_eq!(
+        ok.status.code(),
+        Some(0),
+        "valid creation/deletion/rename patch must pass; stderr={}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&ok.stdout).contains("2 non-test src/ lines added"),
+        "stdout={}",
+        String::from_utf8_lossy(&ok.stdout)
+    );
+}
+
+#[test]
+fn excluded_to_production_rename_and_copy_counted_as_additions() {
+    let lines_400: String = (0..400)
+        .map(|i| format!("pub const R{i}: usize = {i};\n"))
+        .collect();
+
+    let repo = TempRepo::new("excluded-rename");
+    // Enable aggressive copy/rename detection to prove the script neutralizes it.
+    repo.git(&["config", "diff.renames", "copies"]);
+
+    repo.write_file("src/old/tests.rs", &lines_400);
+    repo.write_file("src/tests.rs", &lines_400);
+    repo.write_file("tests/helper.rs", &lines_400);
+    repo.write_file("src/existing.rs", &lines_400);
+    repo.git(&["add", "."]);
+    repo.git(&["commit", "-m", "seed excluded and counted files"]);
+
+    // 1. 100% rename from src/old/tests.rs into src/new.rs must be counted as 400 additions.
+    repo.git(&["mv", "src/old/tests.rs", "src/new.rs"]);
+    let staged_out = run_script(repo.path(), &["HEAD"]);
+    assert_eq!(
+        staged_out.status.code(),
+        Some(1),
+        "staged excluded->production rename must fail cap; stdout={}, stderr={}",
+        String::from_utf8_lossy(&staged_out.stdout),
+        String::from_utf8_lossy(&staged_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&staged_out.stderr).contains("400 non-test src/ lines added"),
+        "stderr={}",
+        String::from_utf8_lossy(&staged_out.stderr)
+    );
+
+    repo.git(&["commit", "-m", "move src/old/tests.rs to src/new.rs"]);
+    let committed_out = run_script(repo.path(), &["HEAD~1", "HEAD"]);
+    assert_eq!(
+        committed_out.status.code(),
+        Some(1),
+        "committed excluded->production rename must fail cap; stdout={}, stderr={}",
+        String::from_utf8_lossy(&committed_out.stdout),
+        String::from_utf8_lossy(&committed_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&committed_out.stderr).contains("400 non-test src/ lines added"),
+        "stderr={}",
+        String::from_utf8_lossy(&committed_out.stderr)
+    );
+
+    // 2. Rename from src/tests.rs into counted src/ must also count all 400 lines.
+    repo.git(&["mv", "src/tests.rs", "src/from_root_tests.rs"]);
+    repo.git(&["commit", "-m", "move src/tests.rs"]);
+    let root_out = run_script(repo.path(), &["HEAD~1", "HEAD"]);
+    assert_eq!(root_out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&root_out.stderr).contains("400 non-test src/ lines added"));
+
+    // 3. Rename from tests/helper.rs (outside src/) into counted src/ must count all 400 lines.
+    repo.git(&["mv", "tests/helper.rs", "src/from_tests_dir.rs"]);
+    repo.git(&["commit", "-m", "move tests/helper.rs"]);
+    let ext_out = run_script(repo.path(), &["HEAD~1", "HEAD"]);
+    assert_eq!(ext_out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&ext_out.stderr).contains("400 non-test src/ lines added"));
+
+    // 4. Copying an existing counted file into a new counted file under diff.renames=copies
+    // must still count all 400 newly duplicated lines.
+    repo.write_file("src/copied.rs", &lines_400);
+    repo.git(&["add", "src/copied.rs"]);
+    repo.git(&["commit", "-m", "copy existing counted file"]);
+    let copy_out = run_script(repo.path(), &["HEAD~1", "HEAD"]);
+    assert_eq!(copy_out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&copy_out.stderr).contains("400 non-test src/ lines added"));
+
+    // 5. Pure rename between two counted paths (src/existing.rs -> src/renamed.rs) adds 0 lines.
+    repo.git(&["mv", "src/existing.rs", "src/renamed.rs"]);
+    repo.git(&["commit", "-m", "rename counted file"]);
+    let ren_out = run_script(repo.path(), &["HEAD~1", "HEAD"]);
+    assert_eq!(
+        ren_out.status.code(),
+        Some(0),
+        "counted->counted 100% rename should add 0 lines; stderr={}",
+        String::from_utf8_lossy(&ren_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&ren_out.stdout).contains("0 non-test src/ lines added"),
+        "stdout={}",
+        String::from_utf8_lossy(&ren_out.stdout)
+    );
+
+    // 6. On --stdin, excluded->counted rename and copy into counted path must fail closed (exit 2).
+    for sneaky in [
+        "diff --git a/src/old/tests.rs b/src/new.rs\nsimilarity index 100%\nrename from src/old/tests.rs\nrename to src/new.rs\n",
+        "diff --git a/tests/helper.rs b/src/helper.rs\nsimilarity index 100%\nrename from tests/helper.rs\nrename to src/helper.rs\n",
+        "diff --git a/src/a.rs b/src/b.rs\nsimilarity index 100%\ncopy from src/a.rs\ncopy to src/b.rs\n",
+    ] {
+        let out = run_script_stdin(&["--stdin"], sneaky);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "sneaky stdin rename/copy must fail closed; stdout={}, stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
