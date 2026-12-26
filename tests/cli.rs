@@ -13,17 +13,17 @@ fn routediff_bin() -> Command {
 fn expected_mutations() -> Vec<&'static str> {
     #[allow(unused_mut)]
     let mut active = Vec::new();
-    #[cfg(all(debug_assertions, feature = "mutation-casefold"))]
+    #[cfg(all(not(release_profile), debug_assertions, feature = "mutation-casefold"))]
     active.push("mutation-casefold");
-    #[cfg(all(debug_assertions, feature = "mutation-segment"))]
+    #[cfg(all(not(release_profile), debug_assertions, feature = "mutation-segment"))]
     active.push("mutation-segment");
-    #[cfg(all(debug_assertions, feature = "mutation-offset"))]
+    #[cfg(all(not(release_profile), debug_assertions, feature = "mutation-offset"))]
     active.push("mutation-offset");
-    #[cfg(all(debug_assertions, feature = "mutation-fidelity"))]
+    #[cfg(all(not(release_profile), debug_assertions, feature = "mutation-fidelity"))]
     active.push("mutation-fidelity");
-    #[cfg(all(debug_assertions, feature = "mutation-stale"))]
+    #[cfg(all(not(release_profile), debug_assertions, feature = "mutation-stale"))]
     active.push("mutation-stale");
-    #[cfg(all(debug_assertions, feature = "mutation-re2"))]
+    #[cfg(all(not(release_profile), debug_assertions, feature = "mutation-re2"))]
     active.push("mutation-re2");
     active
 }
@@ -95,32 +95,44 @@ fn release_forbids_mutations_and_debug_reports_selected_mutations() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let target = TempTargetDir::new("profile-check");
 
-    // 1. Ordinary release build succeeds and reports zero active mutations.
-    let rel_ok = Command::new(&cargo)
-        .current_dir(&manifest_dir)
-        .env("CARGO_TARGET_DIR", &target.0)
-        .args([
-            "run",
-            "--release",
-            "--locked",
-            "--offline",
-            "--",
-            "--build-info",
-        ])
-        .output()
-        .expect("run release --build-info");
-    assert!(
-        rel_ok.status.success(),
-        "ordinary release --build-info failed: {}",
-        String::from_utf8_lossy(&rel_ok.stderr)
-    );
-    let rel_stdout = String::from_utf8(rel_ok.stdout).expect("UTF-8 release stdout");
-    assert_eq!(
-        rel_stdout,
-        format!("routediff {}\nmutations: none\n", routediff::version())
-    );
+    // 1. Ordinary release build (and release with debug assertions enabled) succeeds
+    //    and reports zero active mutations.
+    for (label, extra_env) in [
+        ("ordinary", None),
+        (
+            "debug-assertions",
+            Some(("CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS", "true")),
+        ),
+    ] {
+        let mut cmd = Command::new(&cargo);
+        cmd.current_dir(&manifest_dir)
+            .env("CARGO_TARGET_DIR", &target.0)
+            .args([
+                "run",
+                "--release",
+                "--locked",
+                "--offline",
+                "--",
+                "--build-info",
+            ]);
+        if let Some((k, v)) = extra_env {
+            cmd.env(k, v);
+        }
+        let rel_ok = cmd.output().expect("run release --build-info");
+        assert!(
+            rel_ok.status.success(),
+            "release ({label}) --build-info failed: {}",
+            String::from_utf8_lossy(&rel_ok.stderr)
+        );
+        let rel_stdout = String::from_utf8(rel_ok.stdout).expect("UTF-8 release stdout");
+        assert_eq!(
+            rel_stdout,
+            format!("routediff {}\nmutations: none\n", routediff::version())
+        );
+    }
 
-    // 2. Release build with any mutation-* feature must fail to compile.
+    // 2. Release build with any mutation-* feature must fail to compile, both normally
+    //    and when CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true (or spoofed PROFILE=debug).
     for feat in [
         "mutation-casefold",
         "mutation-segment",
@@ -129,29 +141,67 @@ fn release_forbids_mutations_and_debug_reports_selected_mutations() {
         "mutation-stale",
         "mutation-re2",
     ] {
-        let rel_bad = Command::new(&cargo)
-            .current_dir(&manifest_dir)
-            .env("CARGO_TARGET_DIR", &target.0)
-            .args([
-                "check",
-                "--release",
-                "--locked",
-                "--offline",
-                "--features",
-                feat,
-            ])
-            .output()
-            .expect("check release with mutation feature");
-        assert!(
-            !rel_bad.status.success(),
-            "release build with --features {feat} unexpectedly succeeded"
-        );
-        let stderr = String::from_utf8_lossy(&rel_bad.stderr);
-        assert!(
-            stderr.contains("mutation-* features are forbidden in release builds"),
-            "unexpected stderr for release --features {feat}: {stderr}"
-        );
+        for (label, envs) in [
+            ("release", &[][..]),
+            (
+                "release+debug-assertions",
+                &[("CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS", "true")][..],
+            ),
+            (
+                "release+debug-assertions+spoofed-profile",
+                &[
+                    ("CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS", "true"),
+                    ("PROFILE", "debug"),
+                ][..],
+            ),
+        ] {
+            let mut cmd = Command::new(&cargo);
+            cmd.current_dir(&manifest_dir)
+                .env("CARGO_TARGET_DIR", &target.0)
+                .args([
+                    "check",
+                    "--release",
+                    "--locked",
+                    "--offline",
+                    "--features",
+                    feat,
+                ]);
+            for (k, v) in envs {
+                cmd.env(k, v);
+            }
+            let rel_bad = cmd.output().expect("check release with mutation feature");
+            assert!(
+                !rel_bad.status.success(),
+                "{label} build with --features {feat} unexpectedly succeeded"
+            );
+            let stderr = String::from_utf8_lossy(&rel_bad.stderr);
+            assert!(
+                stderr.contains("mutation-* features are forbidden in release builds"),
+                "unexpected stderr for {label} --features {feat}: {stderr}"
+            );
+        }
     }
+
+    // 2b. Debug build with debug assertions disabled also forbids mutations.
+    let dev_no_assert = Command::new(&cargo)
+        .current_dir(&manifest_dir)
+        .env("CARGO_TARGET_DIR", &target.0)
+        .env("CARGO_PROFILE_DEV_DEBUG_ASSERTIONS", "false")
+        .args([
+            "check",
+            "--locked",
+            "--offline",
+            "--features",
+            "mutation-casefold",
+        ])
+        .output()
+        .expect("check dev without debug_assertions and mutation feature");
+    assert!(
+        !dev_no_assert.status.success(),
+        "dev build with debug_assertions=false and mutation feature unexpectedly succeeded"
+    );
+    assert!(String::from_utf8_lossy(&dev_no_assert.stderr)
+        .contains("mutation-* features are forbidden in release builds"));
 
     // 3. Debug build with explicitly enabled mutation features reports them positively.
     for (features, expected) in [
@@ -275,10 +325,33 @@ fn invalid_cli_invocations_exit_64() {
         &["inventory", "old", "new", "extra"],
         &["inventory", "", "new"],
         &["inventory", "old", "new", "--gateway"],
+        &["inventory", "old", "new", "--gateway="],
+        &[
+            "inventory",
+            "old",
+            "new",
+            "--gateway",
+            "--gateway=infra/main",
+        ],
+        &[
+            "inventory",
+            "old",
+            "new",
+            "--gateway",
+            "--gateway",
+            "infra/main",
+        ],
+        &["inventory", "old", "new", "--gateway", "--"],
+        &["inventory", "old", "new", "--gateway", "--other"],
+        &["inventory", "old", "new", "--gateway", "-infra/main"],
+        &["inventory", "old", "new", "--gateway=-infra/main"],
+        &["inventory", "old", "new", "--gateway=--gateway=infra/main"],
         &["inventory", "old", "new", "--gateway", "no-slash"],
         &["inventory", "old", "new", "--gateway", "/name"],
         &["inventory", "old", "new", "--gateway", "ns/"],
         &["inventory", "old", "new", "--gateway", "a/b/c"],
+        &["inventory", "old", "new", "--gateway", "Infra/main"],
+        &["inventory", "old", "new", "--gateway", "a.b/main"],
         &[
             "inventory",
             "old",
@@ -287,6 +360,32 @@ fn invalid_cli_invocations_exit_64() {
             "a/b",
             "--gateway",
             "c/d",
+        ],
+        &["inventory", "old", "new", "--gateway=a/b", "--gateway=c/d"],
+        &[
+            "inventory",
+            "old",
+            "new",
+            "--gateway",
+            "a/b",
+            "--gateway=c/d",
+        ],
+        &[
+            "inventory",
+            "old",
+            "new",
+            "--gateway=a/b",
+            "--gateway",
+            "c/d",
+        ],
+        &["inventory", "old", "new", "--gateway=a/b", "--gateway"],
+        &[
+            "inventory",
+            "old",
+            "new",
+            "--gateway=a/b",
+            "--gateway",
+            "--gateway=c/d",
         ],
         &["inventory", "old", "new", "--bogus"],
         &["pack"],

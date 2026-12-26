@@ -67,16 +67,24 @@ fn script_path() -> PathBuf {
 }
 
 fn run_script(cwd: &Path, args: &[&str]) -> Output {
-    Command::new("bash")
-        .current_dir(cwd)
-        .arg(script_path())
-        .args(args)
-        .output()
-        .expect("run loc-delta.sh")
+    run_script_with_env(cwd, args, &[])
 }
 
-fn run_script_stdin(args: &[&str], input: &str) -> Output {
-    let mut child = Command::new("bash")
+fn run_script_with_env(cwd: &Path, args: &[&str], envs: &[(&str, &str)]) -> Output {
+    let mut cmd = Command::new("bash");
+    cmd.current_dir(cwd).arg(script_path()).args(args);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    cmd.output().expect("run loc-delta.sh")
+}
+
+fn run_script_stdin_in(cwd: Option<&Path>, args: &[&str], input: &str) -> Output {
+    let mut cmd = Command::new("bash");
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    let mut child = cmd
         .arg(script_path())
         .args(args)
         .stdin(Stdio::piped())
@@ -91,6 +99,10 @@ fn run_script_stdin(args: &[&str], input: &str) -> Output {
         .write_all(input.as_bytes())
         .expect("write stdin");
     child.wait_with_output().expect("wait")
+}
+
+fn run_script_stdin(args: &[&str], input: &str) -> Output {
+    run_script_stdin_in(None, args, input)
 }
 
 #[test]
@@ -441,7 +453,11 @@ fn comments_crossing_hunk_boundaries_and_existing_block_comments() {
         String::from_utf8_lossy(&out.stdout)
     );
 
-    // Also verify the same two-hunk diff via --stdin.
+    // Zero-context two-hunk diff omits destination line 2:
+    // - Outside the repository (blob unavailable), --stdin must fail closed (exit 2).
+    // - Inside the repository (destination blob available), --stdin resolves and verifies
+    //   the blob and counts 0 code lines.
+    // - With context including line 2 (-U1), --stdin succeeds outside the repository too.
     let raw = repo.git(&[
         "-c",
         "diff.noprefix=false",
@@ -453,18 +469,51 @@ fn comments_crossing_hunk_boundaries_and_existing_block_comments() {
         "HEAD~1",
         "HEAD",
     ]);
-    let stdin_out = run_script_stdin(&["--stdin"], &String::from_utf8_lossy(&raw.stdout));
+    let raw_str = String::from_utf8_lossy(&raw.stdout);
+    let stdin_outside = run_script_stdin(&["--stdin"], &raw_str);
     assert_eq!(
-        stdin_out.status.code(),
+        stdin_outside.status.code(),
+        Some(2),
+        "partial --stdin diff omitting line 2 without blob must fail closed; stdout={}, stderr={}",
+        String::from_utf8_lossy(&stdin_outside.stdout),
+        String::from_utf8_lossy(&stdin_outside.stderr)
+    );
+    let stdin_inside = run_script_stdin_in(Some(repo.path()), &["--stdin"], &raw_str);
+    assert_eq!(
+        stdin_inside.status.code(),
         Some(0),
-        "stdin two-hunk block comment must pass; stdout={}, stderr={}",
-        String::from_utf8_lossy(&stdin_out.stdout),
-        String::from_utf8_lossy(&stdin_out.stderr)
+        "repo-backed --stdin two-hunk block comment must pass; stdout={}, stderr={}",
+        String::from_utf8_lossy(&stdin_inside.stdout),
+        String::from_utf8_lossy(&stdin_inside.stderr)
     );
     assert!(
-        String::from_utf8_lossy(&stdin_out.stdout).contains("0 non-test src/ lines added"),
+        String::from_utf8_lossy(&stdin_inside.stdout).contains("0 non-test src/ lines added"),
         "stdout={}",
-        String::from_utf8_lossy(&stdin_out.stdout)
+        String::from_utf8_lossy(&stdin_inside.stdout)
+    );
+    let full_ctx = repo.git(&[
+        "-c",
+        "diff.noprefix=false",
+        "diff",
+        "--no-color",
+        "--unified=1",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "HEAD~1",
+        "HEAD",
+    ]);
+    let stdin_ctx = run_script_stdin(&["--stdin"], &String::from_utf8_lossy(&full_ctx.stdout));
+    assert_eq!(
+        stdin_ctx.status.code(),
+        Some(0),
+        "full-context --stdin two-hunk block comment must pass; stdout={}, stderr={}",
+        String::from_utf8_lossy(&stdin_ctx.stdout),
+        String::from_utf8_lossy(&stdin_ctx.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&stdin_ctx.stdout).contains("0 non-test src/ lines added"),
+        "stdout={}",
+        String::from_utf8_lossy(&stdin_ctx.stdout)
     );
 
     // 2. Additions inserted deep inside an existing block comment (far from /* and */).
@@ -713,7 +762,8 @@ fn rejects_contradictory_paths_between_diff_header_and_body() {
         "index 1111111..2222222 100644\n",
         "--- a/src/old_mod.rs\n",
         "+++ b/src/new_mod.rs\n",
-        "@@ -1,0 +2,1 @@\n",
+        "@@ -1,1 +1,2 @@\n",
+        " pub fn kept() {}\n",
         "+pub fn extra() {}\n",
     );
     let ok = run_script_stdin(&["--stdin"], valid_patch);
@@ -832,4 +882,427 @@ fn excluded_to_production_rename_and_copy_counted_as_additions() {
             String::from_utf8_lossy(&out.stderr)
         );
     }
+}
+
+#[test]
+fn git_pathspec_env_vars_cannot_disable_gate() {
+    let repo = TempRepo::new("pathspec-env");
+    let big: String = (0..400)
+        .map(|i| format!("pub const P{i}: usize = {i};\n"))
+        .collect();
+    repo.write_file("src/over.rs", &big);
+
+    // Untracked check under GIT_LITERAL_PATHSPECS=1 must still reject 400 lines.
+    let untracked_fail =
+        run_script_with_env(repo.path(), &["HEAD"], &[("GIT_LITERAL_PATHSPECS", "1")]);
+    assert_eq!(
+        untracked_fail.status.code(),
+        Some(1),
+        "untracked 400 lines must fail under GIT_LITERAL_PATHSPECS=1; stdout={}, stderr={}",
+        String::from_utf8_lossy(&untracked_fail.stdout),
+        String::from_utf8_lossy(&untracked_fail.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&untracked_fail.stderr).contains("400 non-test src/ lines added")
+    );
+
+    repo.git(&["add", "src/over.rs"]);
+    repo.git(&["commit", "-m", "add 400 lines"]);
+
+    for (k, v) in [
+        ("GIT_LITERAL_PATHSPECS", "1"),
+        ("GIT_NOGLOB_PATHSPECS", "1"),
+        ("GIT_GLOB_PATHSPECS", "1"),
+        ("GIT_ICASE_PATHSPECS", "1"),
+        ("GIT_EXTERNAL_DIFF", "false"),
+        ("GIT_DIFF_OPTS", "-U5"),
+    ] {
+        let out = run_script_with_env(repo.path(), &["HEAD~1", "HEAD"], &[(k, v)]);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "400 lines must fail under {k}={v}; stdout={}, stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("400 non-test src/ lines added"),
+            "env {k}={v} stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn directory_named_tests_rs_is_not_excluded() {
+    let repo = TempRepo::new("tests-rs-dir");
+    repo.write_file(
+        "src/tests.rs/production.rs",
+        "pub fn a() {}\npub fn b() {}\n",
+    );
+    repo.write_file("src/nested/tests.rs/production.rs", "pub fn c() {}\n");
+    // Files actually named tests.rs remain excluded (even inside a tests.rs/ dir).
+    repo.write_file("src/tests.rs/tests.rs", "fn unit_a() {}\n");
+    repo.write_file("src/other/tests.rs", "fn unit_b() {}\n");
+
+    // Untracked working tree check must count all 3 production lines.
+    let wt_out = run_script(repo.path(), &["HEAD"]);
+    assert_eq!(
+        wt_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&wt_out.stderr)
+    );
+    let wt_stdout = String::from_utf8_lossy(&wt_out.stdout);
+    assert!(
+        wt_stdout.contains("src/tests.rs/production.rs: 2"),
+        "stdout={wt_stdout}"
+    );
+    assert!(
+        wt_stdout.contains("src/nested/tests.rs/production.rs: 1"),
+        "stdout={wt_stdout}"
+    );
+    assert!(
+        wt_stdout.contains("3 non-test src/ lines added"),
+        "stdout={wt_stdout}"
+    );
+
+    // Committed check must also count all 3 production lines.
+    repo.git(&["add", "."]);
+    repo.git(&[
+        "commit",
+        "-m",
+        "production files inside tests.rs directories",
+    ]);
+    let rev_out = run_script(repo.path(), &["HEAD~1", "HEAD"]);
+    assert_eq!(
+        rev_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&rev_out.stderr)
+    );
+    let rev_stdout = String::from_utf8_lossy(&rev_out.stdout);
+    assert!(
+        rev_stdout.contains("3 non-test src/ lines added"),
+        "stdout={rev_stdout}"
+    );
+
+    // 400 lines inside src/tests.rs/production.rs must fail the cap.
+    let big: String = (0..400)
+        .map(|i| format!("pub const T{i}: usize = {i};\n"))
+        .collect();
+    repo.write_file("src/tests.rs/production.rs", &big);
+    repo.git(&["add", "src/tests.rs/production.rs"]);
+    repo.git(&["commit", "-m", "400 lines inside tests.rs dir"]);
+    let over = run_script(repo.path(), &["HEAD~1", "HEAD"]);
+    assert_eq!(
+        over.status.code(),
+        Some(1),
+        "400 lines inside src/tests.rs/production.rs must fail cap; stdout={}, stderr={}",
+        String::from_utf8_lossy(&over.stdout),
+        String::from_utf8_lossy(&over.stderr)
+    );
+    assert!(String::from_utf8_lossy(&over.stderr).contains("400 non-test src/ lines added"));
+}
+
+#[test]
+fn short_core_abbrev_handles_new_deleted_and_empty_files() {
+    let repo = TempRepo::new("core-abbrev-5");
+    repo.git(&["config", "core.abbrev", "5"]);
+
+    repo.write_file("src/del.rs", "pub fn doomed() {}\n");
+    repo.write_file("src/empty_del.rs", "");
+    repo.git(&["add", "."]);
+    repo.git(&["commit", "-m", "seed files to delete"]);
+
+    // Delete both non-empty and empty files in one commit.
+    fs::remove_file(repo.path().join("src/del.rs")).expect("remove del.rs");
+    fs::remove_file(repo.path().join("src/empty_del.rs")).expect("remove empty_del.rs");
+    repo.git(&["add", "-A"]);
+    repo.git(&["commit", "-m", "delete non-empty and empty files"]);
+    let del_out = run_script(repo.path(), &["HEAD~1", "HEAD"]);
+    assert_eq!(
+        del_out.status.code(),
+        Some(0),
+        "deleting files under core.abbrev=5 must pass; stdout={}, stderr={}",
+        String::from_utf8_lossy(&del_out.stdout),
+        String::from_utf8_lossy(&del_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&del_out.stdout).contains("0 non-test src/ lines added"),
+        "stdout={}",
+        String::from_utf8_lossy(&del_out.stdout)
+    );
+
+    // Create both non-empty and empty files in the next commit.
+    repo.write_file("src/new.rs", "pub fn one() {}\npub fn two() {}\n");
+    repo.write_file("src/empty_new.rs", "");
+    repo.git(&["add", "."]);
+    repo.git(&["commit", "-m", "create non-empty and empty files"]);
+    let new_out = run_script(repo.path(), &["HEAD~1", "HEAD"]);
+    assert_eq!(
+        new_out.status.code(),
+        Some(0),
+        "creating files under core.abbrev=5 must pass; stdout={}, stderr={}",
+        String::from_utf8_lossy(&new_out.stdout),
+        String::from_utf8_lossy(&new_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&new_out.stdout).contains("2 non-test src/ lines added"),
+        "stdout={}",
+        String::from_utf8_lossy(&new_out.stdout)
+    );
+
+    // Untracked empty and non-empty files under core.abbrev=5 also work.
+    repo.write_file("src/untracked_empty.rs", "");
+    repo.write_file("src/untracked_new.rs", "pub fn three() {}\n");
+    let wt_out = run_script(repo.path(), &["HEAD"]);
+    assert_eq!(
+        wt_out.status.code(),
+        Some(0),
+        "untracked files under core.abbrev=5 must pass; stderr={}",
+        String::from_utf8_lossy(&wt_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&wt_out.stdout).contains("1 non-test src/ lines added"),
+        "stdout={}",
+        String::from_utf8_lossy(&wt_out.stdout)
+    );
+
+    // Stdin diffs with 5-char abbreviated hashes also succeed.
+    let short_stdin = concat!(
+        "diff --git a/src/empty_new.rs b/src/empty_new.rs\n",
+        "new file mode 100644\n",
+        "index 00000..e69de\n",
+        "diff --git a/src/empty_del.rs b/src/empty_del.rs\n",
+        "deleted file mode 100644\n",
+        "index e69de..00000\n",
+        "diff --git a/src/new.rs b/src/new.rs\n",
+        "new file mode 100644\n",
+        "index 00000..f5702\n",
+        "--- /dev/null\n",
+        "+++ b/src/new.rs\n",
+        "@@ -0,0 +1,1 @@\n",
+        "+pub fn ok() {}\n",
+        "diff --git a/src/del.rs b/src/del.rs\n",
+        "deleted file mode 100644\n",
+        "index f5702..00000\n",
+        "--- a/src/del.rs\n",
+        "+++ /dev/null\n",
+        "@@ -1,1 +0,0 @@\n",
+        "-pub fn bye() {}\n",
+    );
+    let stdin_out = run_script_stdin(&["--stdin"], short_stdin);
+    assert_eq!(
+        stdin_out.status.code(),
+        Some(0),
+        "stdin with core.abbrev=5 hashes must pass; stderr={}",
+        String::from_utf8_lossy(&stdin_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&stdin_out.stdout).contains("1 non-test src/ lines added"),
+        "stdout={}",
+        String::from_utf8_lossy(&stdin_out.stdout)
+    );
+}
+
+#[test]
+fn rejects_malformed_and_impossible_hunk_ranges() {
+    let bad_ranges = [
+        // New file skipping lines 1..400
+        "diff --git a/src/new.rs b/src/new.rs\nnew file mode 100644\nindex 0000000..1234567\n--- /dev/null\n+++ b/src/new.rs\n@@ -0,0 +401 @@\n+pub fn x() {}\n",
+        // New file with non-zero source start
+        "diff --git a/src/new.rs b/src/new.rs\n--- /dev/null\n+++ b/src/new.rs\n@@ -1,0 +1,1 @@\n+pub fn x() {}\n",
+        // New file with gap between hunks
+        "diff --git a/src/new.rs b/src/new.rs\n--- /dev/null\n+++ b/src/new.rs\n@@ -0,0 +1,1 @@\n+pub fn a() {}\n@@ -0,0 +3,1 @@\n+pub fn c() {}\n",
+        // Nonempty source range starting at line 0 (explicit count)
+        "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -0,1 +1,1 @@\n-pub fn old() {}\n+pub fn new() {}\n",
+        // Nonempty source range starting at line 0 (implicit count 1)
+        "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -0 +1 @@\n-pub fn old() {}\n+pub fn new() {}\n",
+        // Nonempty destination range starting at line 0
+        "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,1 +0,1 @@\n-pub fn old() {}\n+pub fn new() {}\n",
+        // Deleted file starting after line 1
+        "diff --git a/src/del.rs b/src/del.rs\n--- a/src/del.rs\n+++ /dev/null\n@@ -2,1 +0,0 @@\n-pub fn old() {}\n",
+        // Deleted file with non-zero destination start
+        "diff --git a/src/del.rs b/src/del.rs\n--- a/src/del.rs\n+++ /dev/null\n@@ -1,1 +1,0 @@\n-pub fn old() {}\n",
+        // Deleted file with gap between hunks
+        "diff --git a/src/del.rs b/src/del.rs\n--- a/src/del.rs\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-pub fn a() {}\n@@ -3,1 +0,0 @@\n-pub fn c() {}\n",
+        // Inconsistent first-hunk source/destination offset (-1,0 implies 1 line before; +1,1 implies 0)
+        "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,0 +1,1 @@\n+pub fn a() {}\n",
+        // Inconsistent first-hunk source/destination offset (-0,0 implies 0 before; +2,1 implies 1)
+        "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -0,0 +2,1 @@\n+pub fn a() {}\n",
+        // Overlapping source ranges across two hunks
+        "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,2 +1,2 @@\n pub fn a() {}\n+pub fn b() {}\n-pub fn old_b() {}\n@@ -2,2 +2,2 @@\n pub fn b() {}\n+pub fn c() {}\n-pub fn old_c() {}\n",
+        // Overlapping source range even when destination does not overlap
+        "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,2 +1,2 @@\n pub fn a() {}\n-pub fn old_b() {}\n+pub fn b() {}\n@@ -2,1 +3,1 @@\n-pub fn old_c() {}\n+pub fn c() {}\n",
+        // Inconsistent cumulative line offset on second hunk
+        "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,1 +1,2 @@\n pub fn a() {}\n+pub fn b() {}\n@@ -3,1 +3,1 @@\n-pub fn c() {}\n+pub fn d() {}\n",
+        // Out-of-order hunks
+        "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -3,1 +3,1 @@\n-pub fn c() {}\n+pub fn d() {}\n@@ -1,1 +1,1 @@\n-pub fn a() {}\n+pub fn b() {}\n",
+    ];
+
+    for (idx, bad) in bad_ranges.iter().enumerate() {
+        let out = run_script_stdin(&["--stdin"], bad);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "malformed range case {idx} must exit 2; stdout={}, stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn rejects_noncanonical_paths_including_400_line_dot_prefix() {
+    let mut dot_400 = String::from(
+        "diff --git a/./src/new.rs b/./src/new.rs\nnew file mode 100644\nindex 0000000..1234567\n--- /dev/null\n+++ b/./src/new.rs\n@@ -0,0 +1,400 @@\n",
+    );
+    for i in 0..400 {
+        dot_400.push_str(&format!("+pub const N{i}: usize = {i};\n"));
+    }
+    let dot_out = run_script_stdin(&["--stdin"], &dot_400);
+    assert_eq!(
+        dot_out.status.code(),
+        Some(2),
+        "400-line a/./src/new.rs patch must fail closed with exit 2; stdout={}, stderr={}",
+        String::from_utf8_lossy(&dot_out.stdout),
+        String::from_utf8_lossy(&dot_out.stderr)
+    );
+
+    let bad_paths = [
+        // Dot inside path
+        "diff --git a/src/./new.rs b/src/./new.rs\n--- /dev/null\n+++ b/src/./new.rs\n@@ -0,0 +1,1 @@\n+pub fn x() {}\n",
+        // Parent traversal into src/
+        "diff --git a/docs/../src/new.rs b/docs/../src/new.rs\n--- /dev/null\n+++ b/docs/../src/new.rs\n@@ -0,0 +1,1 @@\n+pub fn x() {}\n",
+        // Absolute path
+        "diff --git a//src/new.rs b//src/new.rs\n--- /dev/null\n+++ b//src/new.rs\n@@ -0,0 +1,1 @@\n+pub fn x() {}\n",
+        // Empty path segment
+        "diff --git a/src//new.rs b/src//new.rs\n--- /dev/null\n+++ b/src//new.rs\n@@ -0,0 +1,1 @@\n+pub fn x() {}\n",
+        // Trailing slash
+        "diff --git a/src/new.rs/ b/src/new.rs/\n--- /dev/null\n+++ b/src/new.rs/\n@@ -0,0 +1,1 @@\n+pub fn x() {}\n",
+        // Backslash separator
+        "diff --git a/src\\new.rs b/src\\new.rs\n--- /dev/null\n+++ b/src\\new.rs\n@@ -0,0 +1,1 @@\n+pub fn x() {}\n",
+        // Metadata-only mode change with noncanonical path
+        "diff --git a/./src/chmod.rs b/./src/chmod.rs\nold mode 100644\nnew mode 100755\n",
+        // Metadata-only empty file with noncanonical path
+        "diff --git a/./src/empty.rs b/./src/empty.rs\nnew file mode 100644\nindex 0000000..e69de29\n",
+        // Metadata-only rename with noncanonical path
+        "diff --git a/./src/a.rs b/./src/b.rs\nsimilarity index 100%\nrename from ./src/a.rs\nrename to ./src/b.rs\n",
+    ];
+    for (idx, bad) in bad_paths.iter().enumerate() {
+        let out = run_script_stdin(&["--stdin"], bad);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "noncanonical path case {idx} must exit 2; stdout={}, stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn stdin_multiline_raw_string_with_omitted_opener_cannot_undercount() {
+    let repo = TempRepo::new("stdin-raw-omitted");
+    let mut existing_raw = String::from("pub const DOC: &str = r#\"\n");
+    for i in 0..20 {
+        existing_raw.push_str(&format!("header {i}\n"));
+    }
+    let split = existing_raw.len();
+    for i in 20..40 {
+        existing_raw.push_str(&format!("footer {i}\n"));
+    }
+    existing_raw.push_str("\"#;\n");
+    repo.write_file("src/raw_ctx.rs", &existing_raw);
+    repo.git(&["add", "src/raw_ctx.rs"]);
+    repo.git(&["commit", "-m", "seed multiline raw string"]);
+
+    let mut updated = existing_raw[..split].to_string();
+    for i in 0..400 {
+        updated.push_str(&format!("// looks like comment {i}\n"));
+    }
+    updated.push_str(&existing_raw[split..]);
+    repo.write_file("src/raw_ctx.rs", &updated);
+    repo.git(&["add", "src/raw_ctx.rs"]);
+    repo.git(&["commit", "-m", "add 400 lines inside raw string"]);
+
+    let zero_ctx = repo.git(&[
+        "-c",
+        "diff.noprefix=false",
+        "diff",
+        "--no-color",
+        "--full-index",
+        "--unified=0",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "HEAD~1",
+        "HEAD",
+    ]);
+    let zero_ctx_str = String::from_utf8_lossy(&zero_ctx.stdout);
+
+    // 1. Outside the repo (destination blob unavailable), partial zero-context --stdin
+    //    must fail closed (exit 2) rather than silently counting 0 lines.
+    let outside_out = run_script_stdin(&["--stdin"], &zero_ctx_str);
+    assert_eq!(
+        outside_out.status.code(),
+        Some(2),
+        "partial --stdin diff without blob must fail closed; stdout={}, stderr={}",
+        String::from_utf8_lossy(&outside_out.stdout),
+        String::from_utf8_lossy(&outside_out.stderr)
+    );
+
+    // 2. Inside the repo (destination blob resolvable and verified), --stdin lexes the
+    //    full blob and fails the 400-line cap (exit 1).
+    let inside_out = run_script_stdin_in(Some(repo.path()), &["--stdin"], &zero_ctx_str);
+    assert_eq!(
+        inside_out.status.code(),
+        Some(1),
+        "repo-backed --stdin raw-string probe must fail cap; stdout={}, stderr={}",
+        String::from_utf8_lossy(&inside_out.stdout),
+        String::from_utf8_lossy(&inside_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&inside_out.stderr).contains("400 non-test src/ lines added"),
+        "stderr={}",
+        String::from_utf8_lossy(&inside_out.stderr)
+    );
+
+    // 3. Tampering with an added line against the real blob inside the repo fails closed (exit 2).
+    let tampered =
+        zero_ctx_str.replacen("+// looks like comment 0\n", "+// tampered comment 0\n", 1);
+    let tamper_out = run_script_stdin_in(Some(repo.path()), &["--stdin"], &tampered);
+    assert_eq!(
+        tamper_out.status.code(),
+        Some(2),
+        "tampered repo-backed --stdin diff must fail closed; stdout={}, stderr={}",
+        String::from_utf8_lossy(&tamper_out.stdout),
+        String::from_utf8_lossy(&tamper_out.stderr)
+    );
+
+    // 4. Full-context diff covering from line 1 counts all 400 lines even outside the repo.
+    let full_ctx = repo.git(&[
+        "-c",
+        "diff.noprefix=false",
+        "diff",
+        "--no-color",
+        "--unified=100",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "HEAD~1",
+        "HEAD",
+    ]);
+    let full_out = run_script_stdin(&["--stdin"], &String::from_utf8_lossy(&full_ctx.stdout));
+    assert_eq!(
+        full_out.status.code(),
+        Some(1),
+        "full-context --stdin raw-string probe must fail cap; stdout={}, stderr={}",
+        String::from_utf8_lossy(&full_out.stdout),
+        String::from_utf8_lossy(&full_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&full_out.stderr).contains("400 non-test src/ lines added"),
+        "stderr={}",
+        String::from_utf8_lossy(&full_out.stderr)
+    );
 }

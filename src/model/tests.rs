@@ -105,8 +105,47 @@ fn resource_identity_and_gateway_ref() {
     assert_eq!(gw.namespace, "infra");
     assert_eq!(gw.name, "main-gw");
 
-    for bad in ["", "main", "/main", "infra/", "a/b/c", "a /b", "a/b\n"] {
-        let diag = GatewayRef::parse(bad).expect_err("invalid gateway ref must fail");
+    let gw_subdomain = GatewayRef::parse("prod-1/edge.main-gw").expect("valid DNS subdomain name");
+    assert_eq!(gw_subdomain.namespace, "prod-1");
+    assert_eq!(gw_subdomain.name, "edge.main-gw");
+
+    let label63 = "a".repeat(63);
+    let label64 = "a".repeat(64);
+    let max_sub = format!("{label63}.{label63}.{label63}.{}", "b".repeat(61));
+    assert_eq!(max_sub.len(), 253);
+    assert!(GatewayRef::parse(&format!("{label63}/{max_sub}")).is_ok());
+
+    let too_long_sub = format!("{max_sub}c");
+    assert_eq!(too_long_sub.len(), 254);
+
+    let bad_refs = [
+        "".to_string(),
+        "main".to_string(),
+        "/main".to_string(),
+        "infra/".to_string(),
+        "a/b/c".to_string(),
+        "a /b".to_string(),
+        "a/b\n".to_string(),
+        "--gateway=infra/main".to_string(),
+        "-infra/main".to_string(),
+        "infra-/main".to_string(),
+        "infra/-main".to_string(),
+        "infra/main-".to_string(),
+        "infra.ns/main".to_string(),
+        "Infra/main".to_string(),
+        "infra/Main".to_string(),
+        "infra/a..b".to_string(),
+        "infra/.main".to_string(),
+        "infra/main.".to_string(),
+        "infra=1/main".to_string(),
+        "infra/main=1".to_string(),
+        "infra_1/main".to_string(),
+        format!("{label64}/main"),
+        format!("infra/{label64}"),
+        format!("infra/{too_long_sub}"),
+    ];
+    for bad in &bad_refs {
+        let diag = GatewayRef::parse(bad).expect_err(&format!("invalid gateway ref `{bad}`"));
         assert_eq!(diag.exit_code, ExitCode::InputOrUsage);
     }
 }

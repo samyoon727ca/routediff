@@ -12,34 +12,29 @@ pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
-#[cfg(not(debug_assertions))]
-#[cfg(any(
-    feature = "mutation-casefold",
-    feature = "mutation-segment",
-    feature = "mutation-offset",
-    feature = "mutation-fidelity",
-    feature = "mutation-stale",
-    feature = "mutation-re2",
-))]
-compile_error!("mutation-* features are forbidden in release builds");
-
 /// Returns compile-time active `mutation-*` features (empty in default/release builds).
-pub fn active_mutations() -> &'static [&'static str] {
+pub const fn active_mutations() -> &'static [&'static str] {
     &[
-        #[cfg(all(debug_assertions, feature = "mutation-casefold"))]
+        #[cfg(feature = "mutation-casefold")]
         "mutation-casefold",
-        #[cfg(all(debug_assertions, feature = "mutation-segment"))]
+        #[cfg(feature = "mutation-segment")]
         "mutation-segment",
-        #[cfg(all(debug_assertions, feature = "mutation-offset"))]
+        #[cfg(feature = "mutation-offset")]
         "mutation-offset",
-        #[cfg(all(debug_assertions, feature = "mutation-fidelity"))]
+        #[cfg(feature = "mutation-fidelity")]
         "mutation-fidelity",
-        #[cfg(all(debug_assertions, feature = "mutation-stale"))]
+        #[cfg(feature = "mutation-stale")]
         "mutation-stale",
-        #[cfg(all(debug_assertions, feature = "mutation-re2"))]
+        #[cfg(feature = "mutation-re2")]
         "mutation-re2",
     ]
 }
+
+#[cfg(any(release_profile, not(debug_assertions)))]
+const _: () = assert!(
+    active_mutations().is_empty(),
+    "mutation-* features are forbidden in release builds"
+);
 
 pub fn format_build_info() -> String {
     let list = match active_mutations() {
@@ -97,9 +92,10 @@ fn parse_inventory(args: &[String]) -> Result<InventoryArgs, Diagnostic> {
         if !raw && arg == "--" {
             raw = true;
         } else if !raw && (arg == "--gateway" || arg.starts_with("--gateway=")) {
-            let v = arg
-                .strip_prefix("--gateway=")
-                .or_else(|| it.next().map(String::as_str));
+            let v = arg.strip_prefix("--gateway=").or_else(|| {
+                it.next()
+                    .and_then(|s| (!s.starts_with('-')).then_some(s.as_str()))
+            });
             let gw = GatewayRef::parse(v.ok_or_else(|| usage("--gateway requires ns/name"))?)?;
             if gateway.replace(gw).is_some() {
                 return Err(usage("duplicate --gateway"));

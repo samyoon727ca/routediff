@@ -100,15 +100,19 @@ pub struct GatewayRef {
 
 impl GatewayRef {
     pub fn parse(raw: &str) -> Result<Self, Diagnostic> {
-        let bad = |c: char| c == '/' || c.is_whitespace() || c.is_control();
-        let ok = |s: &str| !s.is_empty() && !s.chars().any(bad);
-        let Some((namespace, name)) = raw.split_once('/').filter(|(a, b)| ok(a) && ok(b)) else {
-            return Err(Diagnostic::usage_error(format!(
-                "invalid --gateway `{raw}`"
-            )));
+        let an = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit();
+        let lbl = |s: &str| {
+            let b = s.as_bytes();
+            (1..=63).contains(&b.len())
+                && an(b[0])
+                && an(b[b.len() - 1])
+                && b.iter().all(|&c| an(c) || c == b'-')
         };
+        let ok = |(a, b): &(&str, &str)| lbl(a) && b.len() <= 253 && b.split('.').all(lbl);
+        let err = || Diagnostic::usage_error(format!("invalid --gateway `{raw}`"));
+        let (ns, name) = raw.split_once('/').filter(ok).ok_or_else(err)?;
         Ok(Self {
-            namespace: namespace.into(),
+            namespace: ns.into(),
             name: name.into(),
         })
     }

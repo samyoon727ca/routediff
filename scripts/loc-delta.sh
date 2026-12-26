@@ -80,10 +80,19 @@ DST_MODE="stdin"
 DST_REV=""
 REPO_ROOT=""
 
+# Neutralize inherited Git pathspec/diff settings that could disable matching or alter output.
+unset GIT_LITERAL_PATHSPECS \
+  GIT_GLOB_PATHSPECS \
+  GIT_NOGLOB_PATHSPECS \
+  GIT_ICASE_PATHSPECS \
+  GIT_EXTERNAL_DIFF \
+  GIT_DIFF_OPTS \
+  GIT_TEXTCONV
+
 if [ "$USE_STDIN" -eq 1 ]; then
   cat > "$TMP_DIFF"
 else
-  REPO_ROOT="$(git rev-parse --show-toplevel)" || {
+  REPO_ROOT="$(git --no-pager rev-parse --show-toplevel)" || {
     printf '%s\n' "loc-delta: error: not inside a git repository" >&2
     exit 2
   }
@@ -91,6 +100,7 @@ else
 
   GIT_DIFF=(
     git
+    --no-pager
     -c diff.noprefix=false
     -c diff.mnemonicPrefix=false
     -c diff.colorMoved=no
@@ -98,10 +108,12 @@ else
     -c core.quotepath=false
     -c diff.renames=true
     -c diff.suppressBlankEmpty=false
+    -c diff.interHunkContext=0
     diff
     --no-ext-diff
     --no-color
     --no-textconv
+    --full-index
     --submodule=short
     --unified=0
     --src-prefix=a/
@@ -110,15 +122,15 @@ else
 
   # Restrict to counted paths before rename detection so moves from excluded
   # paths (e.g. src/**/tests.rs, tests/) into counted src/ are measured as additions.
+  # Use glob magic so only files named tests.rs are excluded (not directories named tests.rs/).
   COUNTED_PATHSPECS=(
     ':(top)src/'
-    ':(top,exclude)src/tests.rs'
     ':(top,exclude,glob)src/**/tests.rs'
   )
 
   verify_tree() {
     local rev="$1"
-    if [ -z "$rev" ] || [[ "$rev" == -* ]] || ! git rev-parse --verify "${rev}^{tree}" >/dev/null 2>&1; then
+    if [ -z "$rev" ] || [[ "$rev" == -* ]] || ! git --no-pager rev-parse --verify "${rev}^{tree}" >/dev/null 2>&1; then
       printf 'loc-delta: error: invalid git revision: %s\n' "$rev" >&2
       exit 2
     fi
@@ -144,7 +156,7 @@ else
       [ -n "$RIGHT" ] || RIGHT="HEAD"
       verify_tree "$LEFT"
       verify_tree "$RIGHT"
-      MERGE_BASE="$(git merge-base "$LEFT" "$RIGHT")" || {
+      MERGE_BASE="$(git --no-pager merge-base "$LEFT" "$RIGHT")" || {
         printf 'loc-delta: error: unable to compute merge-base for: %s\n' "$SPEC" >&2
         exit 2
       }
@@ -175,12 +187,12 @@ else
     BASE=""
     if [ -n "${LOC_DELTA_BASE:-}" ]; then
       BASE="$LOC_DELTA_BASE"
-    elif git rev-parse --verify origin/main >/dev/null 2>&1; then
-      BASE="$(git merge-base origin/main HEAD)"
-    elif git rev-parse --verify main >/dev/null 2>&1; then
-      BASE="$(git merge-base main HEAD)"
-    elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
-      BASE="$(git rev-parse --verify HEAD~1)"
+    elif git --no-pager rev-parse --verify origin/main >/dev/null 2>&1; then
+      BASE="$(git --no-pager merge-base origin/main HEAD)"
+    elif git --no-pager rev-parse --verify main >/dev/null 2>&1; then
+      BASE="$(git --no-pager merge-base main HEAD)"
+    elif git --no-pager rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+      BASE="$(git --no-pager rev-parse --verify HEAD~1)"
     else
       printf '%s\n' "loc-delta: error: unable to resolve base revision (pass <base> or set LOC_DELTA_BASE)" >&2
       exit 2
@@ -192,7 +204,7 @@ else
   fi
 
   if [ "$INCLUDE_UNTRACKED" -eq 1 ]; then
-    git ls-files -z --others --exclude-standard -- "${COUNTED_PATHSPECS[@]}" > "$TMP_UNTRACKED"
+    git --no-pager ls-files -z --others --exclude-standard -- "${COUNTED_PATHSPECS[@]}" > "$TMP_UNTRACKED"
     while IFS= read -r -d '' untracked; do
       set +e
       "${GIT_DIFF[@]}" --no-index -- /dev/null "$untracked" >> "$TMP_DIFF"
@@ -242,7 +254,21 @@ def fail(line_no: int, msg: str) -> None:
     raise ParseError(line_no, msg)
 
 
+def is_valid_git_path(path: str) -> bool:
+    if not path or path.startswith("/") or any(c in path for c in ("\x00", "\r", "\\")):
+        return False
+    return all(part not in ("", ".", "..") for part in path.split("/"))
+
+
+def validate_git_path(line_no: int, path: str, label: str) -> str:
+    if not is_valid_git_path(path):
+        fail(line_no, f"invalid or noncanonical path in {label}: {path}")
+    return path
+
+
 def is_counted_path(path: str) -> bool:
+    if not is_valid_git_path(path):
+        return False
     if not path.startswith("src/"):
         return False
     if path == "src/tests.rs" or path.endswith("/tests.rs"):
@@ -251,13 +277,15 @@ def is_counted_path(path: str) -> bool:
 
 
 def is_all_zeros(hex_str: str) -> bool:
-    return len(hex_str) >= 7 and set(hex_str) == {"0"}
+    return 4 <= len(hex_str) <= len(EMPTY_BLOB_SHA256) and set(hex_str) == {"0"}
 
 
-def is_empty_blob_hash(hex_str: str) -> bool:
+def is_empty_blob_hash(hex_str: str, require_full: bool = False) -> bool:
+    if require_full:
+        return hex_str in (EMPTY_BLOB_SHA1, EMPTY_BLOB_SHA256)
     return (
-        (7 <= len(hex_str) <= len(EMPTY_BLOB_SHA1) and EMPTY_BLOB_SHA1.startswith(hex_str))
-        or (7 <= len(hex_str) <= len(EMPTY_BLOB_SHA256) and EMPTY_BLOB_SHA256.startswith(hex_str))
+        (4 <= len(hex_str) <= len(EMPTY_BLOB_SHA1) and EMPTY_BLOB_SHA1.startswith(hex_str))
+        or (4 <= len(hex_str) <= len(EMPTY_BLOB_SHA256) and EMPTY_BLOB_SHA256.startswith(hex_str))
     )
 
 
@@ -466,11 +494,11 @@ def parse_diff_git_header(line_no: int, line: str) -> List[Tuple[str, str]]:
             break
         src = rest[2:idx]
         dst = rest[idx + 3 :]
-        if src and dst:
+        if is_valid_git_path(src) and is_valid_git_path(dst):
             candidates.append((src, dst))
         start = idx + 1
     if not candidates:
-        fail(line_no, f"malformed diff --git header (missing a/ or b/ prefix): {line}")
+        fail(line_no, f"malformed or noncanonical diff --git header: {line}")
     return candidates
 
 
@@ -499,11 +527,12 @@ class FileRecord:
         self.old_rem: int = 0
         self.new_rem: int = 0
         self.dst_line: int = 0
-        self.prev_new_end: int = 0
+        self.old_after: int = 0
+        self.new_after: int = 0
+        self.hunk_count: int = 0
         self.last_hunk_kind: Optional[str] = None
         self.added_lines: List[Tuple[int, bytes]] = []
-        self.stdin_lexer = RustLexer()
-        self.stdin_count: int = 0
+        self.dst_seen: Dict[int, bytes] = {}
 
     def effective_dst_mode(self) -> Optional[str]:
         return self.new_file_mode or self.new_mode or self.index_mode
@@ -545,21 +574,50 @@ def parse_hunk(line_no: int, line: str, rec: FileRecord) -> None:
     m = RE_HUNK.match(line)
     if not m:
         fail(line_no, f"malformed hunk header: {line}")
+    old_start = int(m.group(1))
     old_count = int(m.group(2)) if m.group(2) is not None else 1
     new_start = int(m.group(3))
     new_count = int(m.group(4)) if m.group(4) is not None else 1
     if old_count == 0 and new_count == 0:
         fail(line_no, f"empty hunk header: {line}")
-    if rec.dst_deleted and new_count > 0:
-        fail(line_no, f"deleted file hunk cannot have destination lines: {line}")
-    if rec.src_path == "/dev/null" and old_count > 0:
-        fail(line_no, f"new file hunk cannot have source lines: {line}")
-    if new_count > 0:
-        if new_start < 1:
-            fail(line_no, f"invalid destination start line in hunk header: {line}")
-        if new_start <= rec.prev_new_end:
+    if old_count > 0 and old_start < 1:
+        fail(line_no, f"invalid source start line in hunk header: {line}")
+    if new_count > 0 and new_start < 1:
+        fail(line_no, f"invalid destination start line in hunk header: {line}")
+
+    if rec.src_path == "/dev/null":
+        if old_start != 0 or old_count != 0:
+            fail(line_no, f"new file hunk must have -0,0 source range: {line}")
+        if new_count == 0 or new_start != rec.new_after + 1:
+            fail(
+                line_no,
+                f"new file hunk must cover destination continuously from line 1: {line}",
+            )
+        rec.old_after = 0
+        rec.new_after = new_start + new_count - 1
+    elif rec.dst_deleted:
+        if new_start != 0 or new_count != 0:
+            fail(line_no, f"deleted file hunk must have +0,0 destination range: {line}")
+        if old_count == 0 or old_start != rec.old_after + 1:
+            fail(
+                line_no,
+                f"deleted file hunk must cover source continuously from line 1: {line}",
+            )
+        rec.old_after = old_start + old_count - 1
+        rec.new_after = 0
+    else:
+        old_before = old_start - 1 if old_count > 0 else old_start
+        new_before = new_start - 1 if new_count > 0 else new_start
+        gap_old = old_before - rec.old_after
+        gap_new = new_before - rec.new_after
+        if gap_old != gap_new:
+            fail(line_no, f"inconsistent source/destination hunk offset: {line}")
+        if gap_old < 0:
             fail(line_no, f"overlapping or out-of-order hunk header: {line}")
-        rec.prev_new_end = new_start + new_count - 1
+        rec.old_after = old_before + old_count
+        rec.new_after = new_before + new_count
+
+    rec.hunk_count += 1
     rec.old_rem = old_count
     rec.new_rem = new_count
     rec.dst_line = new_start
@@ -607,7 +665,9 @@ def match_binary_line(line_no: int, line: str, rec: FileRecord) -> str:
     return matched_dsts[0]
 
 
-def finish_file(line_no: int, rec: FileRecord, records: List[FileRecord], seen_dsts: set) -> None:
+def finish_file(
+    line_no: int, rec: FileRecord, records: List[FileRecord], seen_dsts: set, dst_mode: str
+) -> None:
     if rec.state == "IN_HUNK":
         if rec.old_rem != 0 or rec.new_rem != 0:
             fail(
@@ -658,19 +718,20 @@ def finish_file(line_no: int, rec: FileRecord, records: List[FileRecord], seen_d
             and rec.index_old is None
             and len(rec.candidates) == 1
         )
+        require_full = dst_mode != "stdin"
         is_empty_new = (
             rec.new_file_mode is not None
             and rec.index_old is not None
             and rec.index_new is not None
             and is_all_zeros(rec.index_old)
-            and is_empty_blob_hash(rec.index_new)
+            and is_empty_blob_hash(rec.index_new, require_full=require_full)
             and len(same_path_candidates) == 1
         )
         is_empty_del = (
             rec.deleted_file_mode is not None
             and rec.index_old is not None
             and rec.index_new is not None
-            and is_empty_blob_hash(rec.index_old)
+            and is_empty_blob_hash(rec.index_old, require_full=require_full)
             and is_all_zeros(rec.index_new)
             and len(same_path_candidates) == 1
         )
@@ -708,7 +769,7 @@ def parse_diff(diff_bytes: bytes, dst_mode: str) -> List[FileRecord]:
 
         if rec.state == "FILE_HEADER":
             if line.startswith("diff --git "):
-                finish_file(line_no, rec, records, seen_dsts)
+                finish_file(line_no, rec, records, seen_dsts, dst_mode)
                 rec = FileRecord(line_no, parse_diff_git_header(line_no, line))
                 continue
 
@@ -799,7 +860,7 @@ def parse_diff(diff_bytes: bytes, dst_mode: str) -> List[FileRecord]:
                     )
                 ):
                     fail(line_no, f"conflicting or duplicate rename from header: {line}")
-                path = m.group(1)
+                path = validate_git_path(line_no, m.group(1), "rename from")
                 rec.candidates = [(s, d) for s, d in rec.candidates if s == path]
                 if not rec.candidates:
                     fail(line_no, f"rename from contradicts diff --git header: {line}")
@@ -819,7 +880,7 @@ def parse_diff(diff_bytes: bytes, dst_mode: str) -> List[FileRecord]:
                     )
                 ):
                     fail(line_no, f"conflicting or duplicate rename to header: {line}")
-                path = m.group(1)
+                path = validate_git_path(line_no, m.group(1), "rename to")
                 rec.candidates = [(s, d) for s, d in rec.candidates if d == path]
                 if not rec.candidates:
                     fail(line_no, f"rename to contradicts diff --git header: {line}")
@@ -839,7 +900,7 @@ def parse_diff(diff_bytes: bytes, dst_mode: str) -> List[FileRecord]:
                     )
                 ):
                     fail(line_no, f"conflicting or duplicate copy from header: {line}")
-                path = m.group(1)
+                path = validate_git_path(line_no, m.group(1), "copy from")
                 rec.candidates = [(s, d) for s, d in rec.candidates if s == path]
                 if not rec.candidates:
                     fail(line_no, f"copy from contradicts diff --git header: {line}")
@@ -859,7 +920,7 @@ def parse_diff(diff_bytes: bytes, dst_mode: str) -> List[FileRecord]:
                     )
                 ):
                     fail(line_no, f"conflicting or duplicate copy to header: {line}")
-                path = m.group(1)
+                path = validate_git_path(line_no, m.group(1), "copy to")
                 rec.candidates = [(s, d) for s, d in rec.candidates if d == path]
                 if not rec.candidates:
                     fail(line_no, f"copy to contradicts diff --git header: {line}")
@@ -871,8 +932,21 @@ def parse_diff(diff_bytes: bytes, dst_mode: str) -> List[FileRecord]:
                 if rec.index_old is not None:
                     fail(line_no, f"duplicate index header: {line}")
                 old_h, new_h, mode_h = m.group(1), m.group(2), m.group(3)
-                if len(old_h) < 4 or len(new_h) < 4:
-                    fail(line_no, f"invalid short object hash in index header: {line}")
+                if dst_mode != "stdin":
+                    valid_lens = (len(EMPTY_BLOB_SHA1), len(EMPTY_BLOB_SHA256))
+                    if (
+                        len(old_h) not in valid_lens
+                        or len(new_h) not in valid_lens
+                        or len(old_h) != len(new_h)
+                    ):
+                        fail(line_no, f"unexpected object hash length in index header: {line}")
+                elif (
+                    len(old_h) < 4
+                    or len(new_h) < 4
+                    or len(old_h) > len(EMPTY_BLOB_SHA256)
+                    or len(new_h) > len(EMPTY_BLOB_SHA256)
+                ):
+                    fail(line_no, f"invalid object hash length in index header: {line}")
                 if rec.new_file_mode is not None and not is_all_zeros(old_h):
                     fail(line_no, f"new file index must start from zero hash: {line}")
                 if rec.deleted_file_mode is not None and not is_all_zeros(new_h):
@@ -904,7 +978,7 @@ def parse_diff(diff_bytes: bytes, dst_mode: str) -> List[FileRecord]:
                 elif src_hdr.startswith("a/") and len(src_hdr) > 2:
                     if rec.new_file_mode is not None:
                         fail(line_no, f"new file mode requires --- /dev/null, got: {line}")
-                    src_p = src_hdr[2:]
+                    src_p = validate_git_path(line_no, src_hdr[2:], "--- header")
                     rec.candidates = [(s, d) for s, d in rec.candidates if s == src_p]
                     if not rec.candidates:
                         fail(line_no, f"--- source path contradicts diff --git header: {line}")
@@ -921,6 +995,7 @@ def parse_diff(diff_bytes: bytes, dst_mode: str) -> List[FileRecord]:
                     rec.dst_path = "/dev/null"
                     rec.dst_deleted = True
                 else:
+                    validate_git_path(line_no, bin_dst, "binary diff header")
                     if is_counted_path(bin_dst):
                         fail(line_no, f"binary file under counted src/ path: {bin_dst}")
                     rec.dst_path = bin_dst
@@ -932,7 +1007,7 @@ def parse_diff(diff_bytes: bytes, dst_mode: str) -> List[FileRecord]:
 
         if rec.state == "AFTER_BINARY":
             if line.startswith("diff --git "):
-                finish_file(line_no, rec, records, seen_dsts)
+                finish_file(line_no, rec, records, seen_dsts, dst_mode)
                 rec = FileRecord(line_no, parse_diff_git_header(line_no, line))
                 continue
             fail(line_no, f"unexpected line after binary diff entry: {line}")
@@ -964,7 +1039,7 @@ def parse_diff(diff_bytes: bytes, dst_mode: str) -> List[FileRecord]:
             elif dst_hdr.startswith("b/") and len(dst_hdr) > 2:
                 if rec.deleted_file_mode is not None:
                     fail(line_no, f"deleted file mode requires +++ /dev/null, got: {line}")
-                dst_p = dst_hdr[2:]
+                dst_p = validate_git_path(line_no, dst_hdr[2:], "+++ header")
                 rec.candidates = [(s, d) for s, d in rec.candidates if d == dst_p]
                 if len(rec.candidates) != 1:
                     fail(line_no, f"+++ destination path contradicts diff --git header: {line}")
@@ -1007,11 +1082,8 @@ def parse_diff(diff_bytes: bytes, dst_mode: str) -> List[FileRecord]:
                     if rec.new_rem < 0:
                         fail(line_no, "hunk added-line count exceeded header")
                     if rec.counted:
-                        if dst_mode == "stdin":
-                            if rec.stdin_lexer.feed_line(payload.decode("utf-8", errors="surrogateescape")):
-                                rec.stdin_count += 1
-                        else:
-                            rec.added_lines.append((rec.dst_line, payload))
+                        rec.added_lines.append((rec.dst_line, payload))
+                        rec.dst_seen[rec.dst_line] = payload
                     rec.dst_line += 1
                     rec.last_hunk_kind = "+"
                     continue
@@ -1026,8 +1098,8 @@ def parse_diff(diff_bytes: bytes, dst_mode: str) -> List[FileRecord]:
                     rec.new_rem -= 1
                     if rec.old_rem < 0 or rec.new_rem < 0:
                         fail(line_no, "hunk context-line count exceeded header")
-                    if rec.counted and dst_mode == "stdin":
-                        rec.stdin_lexer.feed_line(payload.decode("utf-8", errors="surrogateescape"))
+                    if rec.counted:
+                        rec.dst_seen[rec.dst_line] = payload
                     rec.dst_line += 1
                     rec.last_hunk_kind = " "
                     continue
@@ -1042,7 +1114,7 @@ def parse_diff(diff_bytes: bytes, dst_mode: str) -> List[FileRecord]:
                 parse_hunk(line_no, line, rec)
                 continue
             if line.startswith("diff --git "):
-                finish_file(line_no, rec, records, seen_dsts)
+                finish_file(line_no, rec, records, seen_dsts, dst_mode)
                 rec = FileRecord(line_no, parse_diff_git_header(line_no, line))
                 continue
             fail(line_no, f"unexpected line after completed diff hunk: {line}")
@@ -1050,7 +1122,7 @@ def parse_diff(diff_bytes: bytes, dst_mode: str) -> List[FileRecord]:
         fail(line_no, f"internal parser state error: {rec.state}")
 
     if rec is not None:
-        finish_file(len(raw_lines), rec, records, seen_dsts)
+        finish_file(len(raw_lines), rec, records, seen_dsts, dst_mode)
 
     return records
 
@@ -1058,7 +1130,7 @@ def parse_diff(diff_bytes: bytes, dst_mode: str) -> List[FileRecord]:
 def load_destination_bytes(dst_mode: str, dst_rev: str, repo_root: str, dst_path: str) -> bytes:
     if dst_mode == "rev":
         proc = subprocess.run(
-            ["git", "cat-file", "blob", f"{dst_rev}:{dst_path}"],
+            ["git", "--no-pager", "cat-file", "blob", f"{dst_rev}:{dst_path}"],
             cwd=repo_root,
             capture_output=True,
         )
@@ -1068,7 +1140,7 @@ def load_destination_bytes(dst_mode: str, dst_rev: str, repo_root: str, dst_path
         return proc.stdout
     if dst_mode == "worktree":
         parts = dst_path.split("/")
-        if dst_path.startswith("/") or any(p in ("", ".", "..") for p in parts):
+        if not is_valid_git_path(dst_path):
             raise RuntimeError(f"unsafe destination path: {dst_path}")
         cur = repo_root
         for part in parts:
@@ -1087,25 +1159,75 @@ def load_destination_bytes(dst_mode: str, dst_rev: str, repo_root: str, dst_path
     raise RuntimeError(f"unsupported destination mode: {dst_mode}")
 
 
-def count_record_in_full_file(rec: FileRecord, dst_mode: str, dst_rev: str, repo_root: str) -> int:
-    assert rec.dst_path is not None
-    data = load_destination_bytes(dst_mode, dst_rev, repo_root, rec.dst_path)
-    dst_lines = split_git_lines(data)
-    for lineno, expected in rec.added_lines:
+def verify_and_lex_lines(rec: FileRecord, dst_lines: List[bytes], source_desc: str) -> int:
+    if rec.new_after > len(dst_lines):
+        raise RuntimeError(
+            f"hunk destination end {rec.new_after} out of range for {source_desc} ({len(dst_lines)} lines)"
+        )
+    for lineno, expected in rec.dst_seen.items():
         if lineno < 1 or lineno > len(dst_lines):
             raise RuntimeError(
-                f"added line {lineno} out of range for destination file {rec.dst_path} ({len(dst_lines)} lines)"
+                f"destination line {lineno} out of range for {source_desc} ({len(dst_lines)} lines)"
             )
         if dst_lines[lineno - 1] != expected:
-            raise RuntimeError(
-                f"diff content mismatch at {rec.dst_path}:{lineno}"
-            )
+            raise RuntimeError(f"diff content mismatch at {source_desc}:{lineno}")
     lexer = RustLexer()
     code_flags = [
         lexer.feed_line(raw.decode("utf-8", errors="surrogateescape"))
         for raw in dst_lines
     ]
     return sum(1 for lineno, _ in rec.added_lines if code_flags[lineno - 1])
+
+
+def load_stdin_blob(blob_hash: str) -> Optional[bytes]:
+    t_proc = subprocess.run(
+        ["git", "--no-pager", "cat-file", "-t", blob_hash],
+        capture_output=True,
+    )
+    if t_proc.returncode != 0 or t_proc.stdout.strip() != b"blob":
+        return None
+    b_proc = subprocess.run(
+        ["git", "--no-pager", "cat-file", "blob", blob_hash],
+        capture_output=True,
+    )
+    if b_proc.returncode != 0:
+        return None
+    return b_proc.stdout
+
+
+def count_stdin_record(rec: FileRecord) -> int:
+    assert rec.dst_path is not None
+    max_added = max(lineno for lineno, _ in rec.added_lines)
+    if all(n in rec.dst_seen for n in range(1, max_added + 1)):
+        prefix_lines = [rec.dst_seen[n] for n in range(1, max_added + 1)]
+        lexer = RustLexer()
+        code_flags = [
+            lexer.feed_line(raw.decode("utf-8", errors="surrogateescape"))
+            for raw in prefix_lines
+        ]
+        return sum(1 for lineno, _ in rec.added_lines if code_flags[lineno - 1])
+
+    if rec.index_new is not None and not is_all_zeros(rec.index_new):
+        blob = load_stdin_blob(rec.index_new)
+        if blob is not None:
+            return verify_and_lex_lines(
+                rec,
+                split_git_lines(blob),
+                f"{rec.dst_path} (blob {rec.index_new})",
+            )
+
+    missing = next(n for n in range(1, max_added + 1) if n not in rec.dst_seen)
+    raise RuntimeError(
+        f"partial --stdin diff for {rec.dst_path} omits destination line {missing} "
+        f"before added line {max_added}, so lexical state cannot be established "
+        f"(provide full context from line 1 or run in a repository containing the destination blob)"
+    )
+
+
+def count_record_in_full_file(rec: FileRecord, dst_mode: str, dst_rev: str, repo_root: str) -> int:
+    assert rec.dst_path is not None
+    data = load_destination_bytes(dst_mode, dst_rev, repo_root, rec.dst_path)
+    return verify_and_lex_lines(rec, split_git_lines(data), rec.dst_path)
 
 
 def main() -> int:
@@ -1124,14 +1246,12 @@ def main() -> int:
     total = 0
     try:
         for rec in records:
-            if not rec.counted or rec.dst_deleted or rec.dst_path is None:
+            if not rec.counted or rec.dst_deleted or rec.dst_path is None or not rec.added_lines:
                 continue
             if dst_mode == "stdin":
-                count = rec.stdin_count
-            elif rec.added_lines:
-                count = count_record_in_full_file(rec, dst_mode, dst_rev, repo_root)
+                count = count_stdin_record(rec)
             else:
-                count = 0
+                count = count_record_in_full_file(rec, dst_mode, dst_rev, repo_root)
             if count > 0:
                 file_counts[rec.dst_path] = file_counts.get(rec.dst_path, 0) + count
                 total += count
