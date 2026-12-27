@@ -101,14 +101,12 @@ pub struct GatewayRef {
 impl GatewayRef {
     pub fn parse(raw: &str) -> Result<Self, Diagnostic> {
         let an = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit();
-        let lbl = |s: &str| {
+        let seg = |s: &str| {
             let b = s.as_bytes();
-            (1..=63).contains(&b.len())
-                && an(b[0])
-                && an(b[b.len() - 1])
-                && b.iter().all(|&c| an(c) || c == b'-')
+            !b.is_empty() && an(b[0]) && an(b[b.len() - 1]) && b.iter().all(|&c| an(c) || c == b'-')
         };
-        let ok = |(a, b): &(&str, &str)| lbl(a) && b.len() <= 253 && b.split('.').all(lbl);
+        let ns_ok = |s: &str| s.len() <= 63 && seg(s);
+        let ok = |(a, b): &(&str, &str)| ns_ok(a) && b.len() <= 253 && b.split('.').all(seg);
         let err = || Diagnostic::usage_error(format!("invalid --gateway `{raw}`"));
         let (ns, name) = raw.split_once('/').filter(ok).ok_or_else(err)?;
         Ok(Self {

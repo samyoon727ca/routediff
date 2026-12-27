@@ -282,10 +282,12 @@ fn inventory_parses_args_and_fails_closed_stub() {
         })
     );
 
+    let gw64 = format!("infra/{}", "a".repeat(64));
     for args in [
         &["inventory", "old", "new"][..],
         &["inventory", "old", "new", "--gateway", "default/gw"][..],
         &["inventory", "--gateway=default/gw", "old", "new"][..],
+        &["inventory", "old", "new", "--gateway", &gw64][..],
     ] {
         let out = routediff_bin().args(args).output().expect("spawn");
         assert_eq!(

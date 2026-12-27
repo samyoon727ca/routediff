@@ -6,6 +6,41 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
+const GIT_ISOLATION_ENV_VARS: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_NAMESPACE",
+    "GIT_SUPER_PREFIX",
+    "GIT_PREFIX",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+    "GIT_GRAFT_FILE",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_SHALLOW_FILE",
+    "GIT_QUARANTINE_PATH",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+];
+
+fn clear_git_repo_env(cmd: &mut Command) {
+    for var in GIT_ISOLATION_ENV_VARS {
+        cmd.env_remove(var);
+    }
+    for (key, _) in std::env::vars_os() {
+        if let Some(name) = key.to_str() {
+            if name.starts_with("GIT_CONFIG_KEY_") || name.starts_with("GIT_CONFIG_VALUE_") {
+                cmd.env_remove(&key);
+            }
+        }
+    }
+}
+
 struct TempRepo {
     dir: PathBuf,
 }
@@ -42,7 +77,9 @@ impl TempRepo {
     }
 
     fn git(&self, args: &[&str]) -> Output {
-        let out = Command::new("git")
+        let mut cmd = Command::new("git");
+        clear_git_repo_env(&mut cmd);
+        let out = cmd
             .current_dir(&self.dir)
             .args(args)
             .output()
@@ -72,6 +109,7 @@ fn run_script(cwd: &Path, args: &[&str]) -> Output {
 
 fn run_script_with_env(cwd: &Path, args: &[&str], envs: &[(&str, &str)]) -> Output {
     let mut cmd = Command::new("bash");
+    clear_git_repo_env(&mut cmd);
     cmd.current_dir(cwd).arg(script_path()).args(args);
     for (k, v) in envs {
         cmd.env(k, v);
@@ -81,6 +119,7 @@ fn run_script_with_env(cwd: &Path, args: &[&str], envs: &[(&str, &str)]) -> Outp
 
 fn run_script_stdin_in(cwd: Option<&Path>, args: &[&str], input: &str) -> Output {
     let mut cmd = Command::new("bash");
+    clear_git_repo_env(&mut cmd);
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
@@ -1305,4 +1344,499 @@ fn stdin_multiline_raw_string_with_omitted_opener_cannot_undercount() {
         "stderr={}",
         String::from_utf8_lossy(&full_out.stderr)
     );
+}
+
+#[test]
+fn rust_shebang_with_comment_delimiter_and_inner_attributes_regression() {
+    // 1. Reviewer's exact probe: initial shebang containing `/*` followed by 400 public constants.
+    let mut shebang_400 = String::from("#!/usr/bin/env rust-script /*\n");
+    for i in 0..400 {
+        shebang_400.push_str(&format!("pub const S{i}: usize = {i};\n"));
+    }
+
+    let repo = TempRepo::new("shebang-400");
+    repo.write_file("src/script.rs", &shebang_400);
+    repo.git(&["add", "src/script.rs"]);
+    repo.git(&["commit", "-m", "shebang with block comment delimiter"]);
+
+    let rev_out = run_script(repo.path(), &["HEAD~1", "HEAD"]);
+    assert_eq!(
+        rev_out.status.code(),
+        Some(1),
+        "shebang + 400 constants must fail cap in revision mode; stdout={}, stderr={}",
+        String::from_utf8_lossy(&rev_out.stdout),
+        String::from_utf8_lossy(&rev_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&rev_out.stderr).contains("400 non-test src/ lines added"),
+        "stderr={}",
+        String::from_utf8_lossy(&rev_out.stderr)
+    );
+
+    // Same 400-line shebang probe via --stdin must also fail with 400 counted lines.
+    let mut stdin_diff = String::from(
+        "diff --git a/src/script.rs b/src/script.rs\nnew file mode 100644\nindex 0000000..1234567\n--- /dev/null\n+++ b/src/script.rs\n@@ -0,0 +1,401 @@\n",
+    );
+    for line in shebang_400.lines() {
+        stdin_diff.push('+');
+        stdin_diff.push_str(line);
+        stdin_diff.push('\n');
+    }
+    let stdin_out = run_script_stdin(&["--stdin"], &stdin_diff);
+    assert_eq!(
+        stdin_out.status.code(),
+        Some(1),
+        "shebang + 400 constants must fail cap in stdin mode; stdout={}, stderr={}",
+        String::from_utf8_lossy(&stdin_out.stdout),
+        String::from_utf8_lossy(&stdin_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&stdin_out.stderr).contains("400 non-test src/ lines added"),
+        "stderr={}",
+        String::from_utf8_lossy(&stdin_out.stderr)
+    );
+
+    // 2. UTF-8 BOM before shebang with `/*` + 400 constants must also fail cap.
+    let bom_repo = TempRepo::new("bom-shebang-400");
+    bom_repo.write_file("src/bom.rs", &format!("\u{feff}{shebang_400}"));
+    bom_repo.git(&["add", "src/bom.rs"]);
+    bom_repo.git(&["commit", "-m", "BOM + shebang"]);
+    let bom_out = run_script(bom_repo.path(), &["HEAD~1", "HEAD"]);
+    assert_eq!(
+        bom_out.status.code(),
+        Some(1),
+        "BOM + shebang + 400 constants must fail cap; stdout={}, stderr={}",
+        String::from_utf8_lossy(&bom_out.stdout),
+        String::from_utf8_lossy(&bom_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&bom_out.stderr).contains("400 non-test src/ lines added"),
+        "stderr={}",
+        String::from_utf8_lossy(&bom_out.stderr)
+    );
+
+    // 3. Inner attributes (#![...], #! [...], #!/*c*/[...], #!\n[...]) must be preserved as
+    //    normal Rust tokens (counted, and trailing `/*` still opens a real block comment).
+    let attr_repo = TempRepo::new("inner-attrs");
+    attr_repo.write_file(
+        "src/attr_direct.rs",
+        concat!(
+            "#![allow(dead_code)] /*\n", // 1 (inner attr + real block comment opener)
+            "pub const COMMENTED_OUT: usize = 0;\n", // 0 (inside block comment)
+            "*/\n",                      // 0
+            "pub const REAL: usize = 1;\n", // 2
+        ),
+    );
+    attr_repo.write_file(
+        "src/attr_spaced.rs",
+        "#! /* trivia */ [allow(dead_code)]\npub const SPACED: usize = 2;\n", // 2
+    );
+    attr_repo.write_file(
+        "src/attr_multiline.rs",
+        "#!\n[allow(dead_code)]\npub const MULTI: usize = 3;\n", // 3
+    );
+    attr_repo.git(&["add", "."]);
+    attr_repo.git(&["commit", "-m", "inner attribute forms"]);
+
+    let attr_out = run_script(attr_repo.path(), &["HEAD~1", "HEAD"]);
+    assert_eq!(
+        attr_out.status.code(),
+        Some(0),
+        "inner attributes must pass cleanly; stdout={}, stderr={}",
+        String::from_utf8_lossy(&attr_out.stdout),
+        String::from_utf8_lossy(&attr_out.stderr)
+    );
+    let attr_stdout = String::from_utf8_lossy(&attr_out.stdout);
+    assert!(
+        attr_stdout.contains("src/attr_direct.rs: 2"),
+        "stdout={attr_stdout}"
+    );
+    assert!(
+        attr_stdout.contains("src/attr_spaced.rs: 2"),
+        "stdout={attr_stdout}"
+    );
+    assert!(
+        attr_stdout.contains("src/attr_multiline.rs: 3"),
+        "stdout={attr_stdout}"
+    );
+    assert!(
+        attr_stdout.contains("7 non-test src/ lines added"),
+        "stdout={attr_stdout}"
+    );
+}
+
+#[test]
+fn rejects_invalid_modes_and_contradictory_extended_headers_regardless_of_order() {
+    let empty_sha1 = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
+    let empty_sha256 = "473a0f4c3be8a93681a267e3b1e9a7dcda1185436fe141f7749120a303721813";
+    let zero_sha1 = "0000000000000000000000000000000000000000";
+    let zero_sha256 = "0000000000000000000000000000000000000000000000000000000000000000";
+    let nonempty_sha1 = "1111111111111111111111111111111111111111";
+
+    let bad_cases = [
+        // Reviewer's probe: unsupported modes 000000 / 777777.
+        "diff --git a/src/a.rs b/src/a.rs\nold mode 000000\nnew mode 777777\n".to_string(),
+        // Mode change to special type (Git splits type changes into delete+create).
+        "diff --git a/src/a.rs b/src/a.rs\nold mode 100644\nnew mode 120000\n".to_string(),
+        "diff --git a/docs/a.txt b/docs/a.txt\nold mode 120000\nnew mode 100644\n".to_string(),
+        // Invalid new/deleted/index modes.
+        "diff --git a/src/a.rs b/src/a.rs\nnew file mode 000000\nindex 0000000..e69de29\n"
+            .to_string(),
+        "diff --git a/src/a.rs b/src/a.rs\ndeleted file mode 777777\nindex e69de29..0000000\n"
+            .to_string(),
+        "diff --git a/src/a.rs b/src/a.rs\nindex 1111111..2222222 100600\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,1 +1,1 @@\n-fn a() {}\n+fn b() {}\n"
+            .to_string(),
+        // Reviewer's probe: regular-file mode change accompanied by index mode 120000 (both orders).
+        "diff --git a/src/a.rs b/src/a.rs\nold mode 100644\nnew mode 100755\nindex 1111111..2222222 120000\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,1 +1,1 @@\n-fn a() {}\n+fn b() {}\n"
+            .to_string(),
+        "diff --git a/src/a.rs b/src/a.rs\nindex 1111111..2222222 120000\nold mode 100644\nnew mode 100755\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,1 +1,1 @@\n-fn a() {}\n+fn b() {}\n"
+            .to_string(),
+        // Mode change with any index mode (even 100755) is invalid in Git diffs (both orders).
+        "diff --git a/src/a.rs b/src/a.rs\nold mode 100644\nnew mode 100755\nindex 1111111..2222222 100755\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,1 +1,1 @@\n-fn a() {}\n+fn b() {}\n"
+            .to_string(),
+        "diff --git a/src/a.rs b/src/a.rs\nindex 1111111..2222222 100755\nold mode 100644\nnew mode 100755\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,1 +1,1 @@\n-fn a() {}\n+fn b() {}\n"
+            .to_string(),
+        // Reversed order: index before new/deleted file mode with conflicting non-zero hashes.
+        "diff --git a/src/a.rs b/src/a.rs\nindex 1111111..2222222\nnew file mode 100644\n--- /dev/null\n+++ b/src/a.rs\n@@ -0,0 +1,1 @@\n+fn a() {}\n"
+            .to_string(),
+        "diff --git a/src/a.rs b/src/a.rs\nindex 1111111..2222222\ndeleted file mode 100644\n--- a/src/a.rs\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-fn a() {}\n"
+            .to_string(),
+        // Creation/deletion index carrying a trailing mode (both orders).
+        "diff --git a/src/a.rs b/src/a.rs\nnew file mode 100644\nindex 0000000..1234567 100644\n--- /dev/null\n+++ b/src/a.rs\n@@ -0,0 +1,1 @@\n+fn a() {}\n"
+            .to_string(),
+        "diff --git a/src/a.rs b/src/a.rs\nindex 0000000..1234567 100644\nnew file mode 100644\n--- /dev/null\n+++ b/src/a.rs\n@@ -0,0 +1,1 @@\n+fn a() {}\n"
+            .to_string(),
+        // Non-zero index with --- /dev/null or +++ /dev/null.
+        "diff --git a/src/a.rs b/src/a.rs\nindex 1111111..2222222 100644\n--- /dev/null\n+++ b/src/a.rs\n@@ -0,0 +1,1 @@\n+fn a() {}\n"
+            .to_string(),
+        "diff --git a/src/a.rs b/src/a.rs\nindex 1111111..2222222 100644\n--- a/src/a.rs\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-fn a() {}\n"
+            .to_string(),
+        // Zero hash without new/deleted file mode.
+        "diff --git a/src/a.rs b/src/a.rs\nindex 0000000..1234567\n--- /dev/null\n+++ b/src/a.rs\n@@ -0,0 +1,1 @@\n+fn a() {}\n"
+            .to_string(),
+        // Identical old and new hashes in index header.
+        "diff --git a/src/a.rs b/src/a.rs\nindex 1111111..1111111 100644\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,1 +1,1 @@\n-fn a() {}\n+fn b() {}\n"
+            .to_string(),
+        // Reviewer's probe: new file claiming full empty-blob hash (SHA-1 and SHA-256) with nonempty hunk.
+        format!(
+            "diff --git a/src/a.rs b/src/a.rs\nnew file mode 100644\nindex {zero_sha1}..{empty_sha1}\n--- /dev/null\n+++ b/src/a.rs\n@@ -0,0 +1,1 @@\n+pub fn hidden() {{}}\n"
+        ),
+        format!(
+            "diff --git a/src/a.rs b/src/a.rs\nindex {zero_sha1}..{empty_sha1}\nnew file mode 100644\n--- /dev/null\n+++ b/src/a.rs\n@@ -0,0 +1,1 @@\n+pub fn hidden() {{}}\n"
+        ),
+        format!(
+            "diff --git a/src/a.rs b/src/a.rs\nnew file mode 100644\nindex {zero_sha256}..{empty_sha256}\n--- /dev/null\n+++ b/src/a.rs\n@@ -0,0 +1,1 @@\n+pub fn hidden() {{}}\n"
+        ),
+        // Deleted file claiming full empty-blob hash with nonempty hunk.
+        format!(
+            "diff --git a/src/a.rs b/src/a.rs\ndeleted file mode 100644\nindex {empty_sha1}..{zero_sha1}\n--- a/src/a.rs\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-pub fn gone() {{}}\n"
+        ),
+        // Modified file claiming full empty-blob destination hash while supplying destination lines.
+        format!(
+            "diff --git a/src/a.rs b/src/a.rs\nindex {nonempty_sha1}..{empty_sha1} 100644\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,1 +1,1 @@\n-pub fn a() {{}}\n+pub fn b() {{}}\n"
+        ),
+        // Modified file claiming full empty-blob source hash while supplying source lines.
+        format!(
+            "diff --git a/src/a.rs b/src/a.rs\nindex {empty_sha1}..{nonempty_sha1} 100644\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,1 +1,1 @@\n-pub fn a() {{}}\n+pub fn b() {{}}\n"
+        ),
+        // 100% similarity rename carrying a patch hunk.
+        "diff --git a/src/a.rs b/src/b.rs\nsimilarity index 100%\nrename from src/a.rs\nrename to src/b.rs\nindex 1111111..2222222 100644\n--- a/src/a.rs\n+++ b/src/b.rs\n@@ -1,1 +1,2 @@\n pub fn a() {}\n+pub fn b() {}\n"
+            .to_string(),
+        // New file mode combined with similarity index (both orders).
+        "diff --git a/src/a.rs b/src/a.rs\nnew file mode 100644\nsimilarity index 100%\nindex 0000000..e69de29\n"
+            .to_string(),
+        "diff --git a/src/a.rs b/src/a.rs\nsimilarity index 100%\nnew file mode 100644\nindex 0000000..e69de29\n"
+            .to_string(),
+    ];
+
+    for (idx, bad) in bad_cases.iter().enumerate() {
+        let out = run_script_stdin(&["--stdin"], bad);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "contradictory metadata case {idx} must exit 2; stdout={}, stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // Legitimate mode-change-with-edit, empty->nonempty, and nonempty->empty diffs still pass.
+    let valid_cases = format!(
+        concat!(
+            "diff --git a/src/chmod_edit.rs b/src/chmod_edit.rs\n",
+            "old mode 100644\n",
+            "new mode 100755\n",
+            "index {nonempty_sha1}..2222222222222222222222222222222222222222\n",
+            "--- a/src/chmod_edit.rs\n",
+            "+++ b/src/chmod_edit.rs\n",
+            "@@ -1,1 +1,2 @@\n",
+            " pub fn a() {{}}\n",
+            "+pub fn b() {{}}\n",
+            "diff --git a/src/fill.rs b/src/fill.rs\n",
+            "index {empty_sha1}..{nonempty_sha1} 100644\n",
+            "--- a/src/fill.rs\n",
+            "+++ b/src/fill.rs\n",
+            "@@ -0,0 +1,1 @@\n",
+            "+pub fn filled() {{}}\n",
+            "diff --git a/src/empty_out.rs b/src/empty_out.rs\n",
+            "index {nonempty_sha1}..{empty_sha1} 100644\n",
+            "--- a/src/empty_out.rs\n",
+            "+++ b/src/empty_out.rs\n",
+            "@@ -1,1 +0,0 @@\n",
+            "-pub fn removed() {{}}\n",
+        ),
+        nonempty_sha1 = nonempty_sha1,
+        empty_sha1 = empty_sha1,
+    );
+    let ok = run_script_stdin(&["--stdin"], &valid_cases);
+    assert_eq!(
+        ok.status.code(),
+        Some(0),
+        "valid mode-change/empty-transition diff must pass; stderr={}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&ok.stdout).contains("2 non-test src/ lines added"),
+        "stdout={}",
+        String::from_utf8_lossy(&ok.stdout)
+    );
+}
+
+#[test]
+fn rejects_duplicate_rename_sources_and_self_renames() {
+    let bad_renames = [
+        // Reviewer's exact probe: two 100% pure renames from src/a.rs to src/b.rs and src/c.rs.
+        concat!(
+            "diff --git a/src/a.rs b/src/b.rs\n",
+            "similarity index 100%\n",
+            "rename from src/a.rs\n",
+            "rename to src/b.rs\n",
+            "diff --git a/src/a.rs b/src/c.rs\n",
+            "similarity index 100%\n",
+            "rename from src/a.rs\n",
+            "rename to src/c.rs\n",
+        ),
+        // Pure rename + edited rename reusing the same source.
+        concat!(
+            "diff --git a/src/a.rs b/src/b.rs\n",
+            "similarity index 100%\n",
+            "rename from src/a.rs\n",
+            "rename to src/b.rs\n",
+            "diff --git a/src/a.rs b/src/c.rs\n",
+            "similarity index 80%\n",
+            "rename from src/a.rs\n",
+            "rename to src/c.rs\n",
+            "index 1111111..2222222 100644\n",
+            "--- a/src/a.rs\n",
+            "+++ b/src/c.rs\n",
+            "@@ -1,1 +1,2 @@\n",
+            " pub fn a() {}\n",
+            "+pub fn c() {}\n",
+        ),
+        // In-place edit of src/a.rs + pure rename from src/a.rs (disguised copy).
+        concat!(
+            "diff --git a/src/a.rs b/src/a.rs\n",
+            "old mode 100644\n",
+            "new mode 100755\n",
+            "diff --git a/src/a.rs b/src/b.rs\n",
+            "similarity index 100%\n",
+            "rename from src/a.rs\n",
+            "rename to src/b.rs\n",
+        ),
+        // Delete src/a.rs + pure rename from src/a.rs.
+        concat!(
+            "diff --git a/src/a.rs b/src/a.rs\n",
+            "deleted file mode 100644\n",
+            "index 1234567..0000000\n",
+            "--- a/src/a.rs\n",
+            "+++ /dev/null\n",
+            "@@ -1,1 +0,0 @@\n",
+            "-pub fn a() {}\n",
+            "diff --git a/src/a.rs b/src/b.rs\n",
+            "similarity index 100%\n",
+            "rename from src/a.rs\n",
+            "rename to src/b.rs\n",
+        ),
+        // Pure self-rename.
+        concat!(
+            "diff --git a/src/a.rs b/src/a.rs\n",
+            "similarity index 100%\n",
+            "rename from src/a.rs\n",
+            "rename to src/a.rs\n",
+        ),
+        // Edited self-rename.
+        concat!(
+            "diff --git a/src/a.rs b/src/a.rs\n",
+            "similarity index 80%\n",
+            "rename from src/a.rs\n",
+            "rename to src/a.rs\n",
+            "index 1111111..2222222 100644\n",
+            "--- a/src/a.rs\n",
+            "+++ b/src/a.rs\n",
+            "@@ -1,1 +1,2 @@\n",
+            " pub fn a() {}\n",
+            "+pub fn b() {}\n",
+        ),
+        // Self-copy outside src/.
+        concat!(
+            "diff --git a/fixtures/a.yaml b/fixtures/a.yaml\n",
+            "similarity index 100%\n",
+            "copy from fixtures/a.yaml\n",
+            "copy to fixtures/a.yaml\n",
+        ),
+    ];
+
+    for (idx, bad) in bad_renames.iter().enumerate() {
+        let out = run_script_stdin(&["--stdin"], bad);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "invalid rename case {idx} must exit 2; stdout={}, stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // Valid rename swap (a -> b and b -> a) and rename + create at vacated source must pass.
+    let valid_swap = concat!(
+        "diff --git a/src/a.rs b/src/b.rs\n",
+        "similarity index 100%\n",
+        "rename from src/a.rs\n",
+        "rename to src/b.rs\n",
+        "diff --git a/src/b.rs b/src/a.rs\n",
+        "similarity index 100%\n",
+        "rename from src/b.rs\n",
+        "rename to src/a.rs\n",
+    );
+    let swap_out = run_script_stdin(&["--stdin"], valid_swap);
+    assert_eq!(
+        swap_out.status.code(),
+        Some(0),
+        "valid rename swap must pass; stderr={}",
+        String::from_utf8_lossy(&swap_out.stderr)
+    );
+
+    let rename_and_create = concat!(
+        "diff --git a/src/a.rs b/src/b.rs\n",
+        "similarity index 100%\n",
+        "rename from src/a.rs\n",
+        "rename to src/b.rs\n",
+        "diff --git a/src/a.rs b/src/a.rs\n",
+        "new file mode 100644\n",
+        "index 0000000..1234567\n",
+        "--- /dev/null\n",
+        "+++ b/src/a.rs\n",
+        "@@ -0,0 +1,1 @@\n",
+        "+pub fn fresh() {}\n",
+    );
+    let rc_out = run_script_stdin(&["--stdin"], rename_and_create);
+    assert_eq!(
+        rc_out.status.code(),
+        Some(0),
+        "rename + create at vacated source must pass; stderr={}",
+        String::from_utf8_lossy(&rc_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&rc_out.stdout).contains("1 non-test src/ lines added"),
+        "stdout={}",
+        String::from_utf8_lossy(&rc_out.stdout)
+    );
+}
+
+#[test]
+fn temp_repo_isolates_from_inherited_git_repo_env_vars() {
+    const CHILD_FLAG: &str = "ROUTEDIFF_LOC_DELTA_ISOLATION_CHILD";
+
+    if std::env::var_os(CHILD_FLAG).is_some() {
+        // Child process actually has caller's Git repository-selection env vars set.
+        assert!(std::env::var_os("GIT_DIR").is_some());
+        assert!(std::env::var_os("GIT_WORK_TREE").is_some());
+        assert!(std::env::var_os("GIT_INDEX_FILE").is_some());
+
+        let inner = TempRepo::new("isolation-inner");
+        inner.git(&["config", "diff.noprefix", "true"]);
+        inner.write_file(
+            "src/isolated.rs",
+            "pub fn one() {}\npub fn two() {}\npub fn three() {}\n",
+        );
+        inner.git(&["add", "src/isolated.rs"]);
+        inner.git(&["commit", "-m", "commit in inner repo"]);
+
+        let out = run_script_with_env(
+            inner.path(),
+            &["HEAD~1", "HEAD"],
+            &[("GIT_LITERAL_PATHSPECS", "1")],
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "inner repo loc-delta failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("src/isolated.rs: 3"), "stdout={stdout}");
+        assert!(
+            stdout.contains("3 non-test src/ lines added"),
+            "stdout={stdout}"
+        );
+        return;
+    }
+
+    // Parent: create disposable caller repository with a pre-staged uncommitted file.
+    let caller = TempRepo::new("isolation-caller");
+    let head_before =
+        String::from_utf8(caller.git(&["rev-parse", "HEAD"]).stdout).expect("UTF-8 HEAD before");
+    caller.write_file("staged.txt", "do not commit me\n");
+    caller.git(&["add", "staged.txt"]);
+    let status_before = String::from_utf8(caller.git(&["status", "--porcelain"]).stdout)
+        .expect("UTF-8 status before");
+    let config_before = String::from_utf8(caller.git(&["config", "--local", "--list"]).stdout)
+        .expect("UTF-8 config before");
+    assert_eq!(status_before, "A  staged.txt\n");
+
+    let exe = std::env::current_exe().expect("current test binary path");
+    let child = Command::new(exe)
+        .args([
+            "--exact",
+            "temp_repo_isolates_from_inherited_git_repo_env_vars",
+            "--nocapture",
+        ])
+        .env(CHILD_FLAG, "1")
+        .env("GIT_DIR", caller.path().join(".git"))
+        .env("GIT_WORK_TREE", caller.path())
+        .env("GIT_INDEX_FILE", caller.path().join(".git/index"))
+        .env("GIT_COMMON_DIR", caller.path().join(".git"))
+        .env("GIT_OBJECT_DIRECTORY", caller.path().join(".git/objects"))
+        .env("GIT_CONFIG", caller.path().join(".git/config"))
+        .output()
+        .expect("spawn isolation child test");
+    assert!(
+        child.status.success(),
+        "isolation child test failed;\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&child.stdout),
+        String::from_utf8_lossy(&child.stderr)
+    );
+
+    // Caller repository must be completely untouched: same HEAD, staged file still staged,
+    // same local config, and no files leaked from the inner repository.
+    let head_after =
+        String::from_utf8(caller.git(&["rev-parse", "HEAD"]).stdout).expect("UTF-8 HEAD after");
+    let status_after = String::from_utf8(caller.git(&["status", "--porcelain"]).stdout)
+        .expect("UTF-8 status after");
+    let config_after = String::from_utf8(caller.git(&["config", "--local", "--list"]).stdout)
+        .expect("UTF-8 config after");
+
+    assert_eq!(
+        head_after, head_before,
+        "caller repo HEAD was mutated by inner TempRepo!"
+    );
+    assert_eq!(
+        status_after, status_before,
+        "caller repo pre-staged index was mutated by inner TempRepo!"
+    );
+    assert_eq!(
+        config_after, config_before,
+        "caller repo local git config was mutated by inner TempRepo!"
+    );
+    assert!(!caller.path().join("src/isolated.rs").exists());
 }

@@ -111,9 +111,21 @@ fn resource_identity_and_gateway_ref() {
 
     let label63 = "a".repeat(63);
     let label64 = "a".repeat(64);
+    let single253 = "a".repeat(253);
+    let single254 = "a".repeat(254);
     let max_sub = format!("{label63}.{label63}.{label63}.{}", "b".repeat(61));
     assert_eq!(max_sub.len(), 253);
     assert!(GatewayRef::parse(&format!("{label63}/{max_sub}")).is_ok());
+
+    let gw64 = GatewayRef::parse(&format!("infra/{label64}"))
+        .expect("64-char single-segment Gateway name is a valid Kubernetes DNS subdomain");
+    assert_eq!(gw64.namespace, "infra");
+    assert_eq!(gw64.name, label64);
+
+    let gw253 = GatewayRef::parse(&format!("infra/{single253}"))
+        .expect("253-char single-segment Gateway name is a valid Kubernetes DNS subdomain");
+    assert_eq!(gw253.namespace, "infra");
+    assert_eq!(gw253.name, single253);
 
     let too_long_sub = format!("{max_sub}c");
     assert_eq!(too_long_sub.len(), 254);
@@ -135,13 +147,15 @@ fn resource_identity_and_gateway_ref() {
         "Infra/main".to_string(),
         "infra/Main".to_string(),
         "infra/a..b".to_string(),
+        "infra/a-.b".to_string(),
+        "infra/a.-b".to_string(),
         "infra/.main".to_string(),
         "infra/main.".to_string(),
         "infra=1/main".to_string(),
         "infra/main=1".to_string(),
         "infra_1/main".to_string(),
         format!("{label64}/main"),
-        format!("infra/{label64}"),
+        format!("infra/{single254}"),
         format!("infra/{too_long_sub}"),
     ];
     for bad in &bad_refs {

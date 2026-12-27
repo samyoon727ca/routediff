@@ -228,6 +228,8 @@ from typing import Dict, List, Optional, Tuple
 EMPTY_BLOB_SHA1 = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
 EMPTY_BLOB_SHA256 = "473a0f4c3be8a93681a267e3b1e9a7dcda1185436fe141f7749120a303721813"
 HEX_DIGITS = set("0123456789abcdefABCDEF")
+VALID_GIT_MODES = frozenset({"100644", "100755", "120000", "160000"})
+REGULAR_GIT_MODES = frozenset({"100644", "100755"})
 
 RE_OLD_MODE = re.compile(r"^old mode ([0-7]{6})$")
 RE_NEW_MODE = re.compile(r"^new mode ([0-7]{6})$")
@@ -480,6 +482,74 @@ class RustLexer:
         return has_code
 
 
+def classify_initial_shebang(lines: List[str], complete: bool) -> str:
+    """Matches rustc_lexer::strip_shebang after optional leading UTF-8 BOM.
+
+    Returns:
+      - "yes": line 0 is a Rust shebang (ignored by rustc before tokenization)
+      - "no": line 0 is not a shebang (including inner attributes like #![...])
+      - "unknown": partial prefix ended in trivia after #! before deciding
+    """
+    if not lines or not lines[0].startswith("#!"):
+        return "no"
+    text = "\n".join(lines)
+    n = len(text)
+    i = 2
+    while i < n:
+        ch = text[i]
+        if ch.isspace():
+            i += 1
+            continue
+        if i + 1 < n and ch == "/" and text[i + 1] == "/":
+            # Doc line comments (//! and /// not followed by /) are tokens, not trivia.
+            if i + 2 < n and text[i + 2] == "!":
+                return "yes"
+            if i + 2 < n and text[i + 2] == "/" and (i + 3 >= n or text[i + 3] != "/"):
+                return "yes"
+            nl = text.find("\n", i + 2)
+            i = n if nl == -1 else nl + 1
+            continue
+        if i + 1 < n and ch == "/" and text[i + 1] == "*":
+            # Doc block comments (/*! and /** not followed by * or /) are tokens, not trivia.
+            if i + 2 < n and text[i + 2] == "!":
+                return "yes"
+            if i + 2 < n and text[i + 2] == "*":
+                if i + 3 >= n or text[i + 3] not in ("*", "/"):
+                    return "yes"
+            depth = 1
+            j = i + 2
+            while j < n and depth > 0:
+                if j + 1 < n and text[j] == "/" and text[j + 1] == "*":
+                    depth += 1
+                    j += 2
+                elif j + 1 < n and text[j] == "*" and text[j + 1] == "/":
+                    depth -= 1
+                    j += 2
+                else:
+                    j += 1
+            if depth > 0:
+                return "yes" if complete else "unknown"
+            i = j
+            continue
+        return "no" if ch == "[" else "yes"
+    return "yes" if complete else "unknown"
+
+
+def lex_rust_lines(raw_lines: List[bytes], complete: bool) -> Optional[List[bool]]:
+    if not raw_lines:
+        return []
+    lines = [raw.decode("utf-8", errors="surrogateescape") for raw in raw_lines]
+    if lines[0].startswith("\ufeff"):
+        lines[0] = lines[0][1:]
+    shebang = classify_initial_shebang(lines, complete)
+    if shebang == "unknown":
+        return None
+    lexer = RustLexer()
+    if shebang == "yes":
+        return [False] + [lexer.feed_line(line) for line in lines[1:]]
+    return [lexer.feed_line(line) for line in lines]
+
+
 def parse_diff_git_header(line_no: int, line: str) -> List[Tuple[str, str]]:
     if not line.startswith("diff --git "):
         fail(line_no, f"malformed diff --git header (missing a/ or b/ prefix): {line}")
@@ -539,6 +609,17 @@ class FileRecord:
 
 
 def validate_extended_headers(line_no: int, rec: FileRecord) -> None:
+    if rec.old_mode is not None and rec.old_mode not in REGULAR_GIT_MODES:
+        fail(line_no, f"unsupported old mode: {rec.old_mode}")
+    if rec.new_mode is not None and rec.new_mode not in REGULAR_GIT_MODES:
+        fail(line_no, f"unsupported new mode: {rec.new_mode}")
+    if rec.new_file_mode is not None and rec.new_file_mode not in VALID_GIT_MODES:
+        fail(line_no, f"unsupported new file mode: {rec.new_file_mode}")
+    if rec.deleted_file_mode is not None and rec.deleted_file_mode not in VALID_GIT_MODES:
+        fail(line_no, f"unsupported deleted file mode: {rec.deleted_file_mode}")
+    if rec.index_mode is not None and rec.index_mode not in VALID_GIT_MODES:
+        fail(line_no, f"unsupported index mode: {rec.index_mode}")
+
     if (rec.old_mode is None) != (rec.new_mode is None):
         fail(line_no, "incomplete mode change header (missing old mode or new mode)")
     if rec.old_mode is not None and rec.old_mode == rec.new_mode:
@@ -547,8 +628,86 @@ def validate_extended_headers(line_no: int, rec: FileRecord) -> None:
         fail(line_no, "incomplete rename header (missing rename from or rename to)")
     if (rec.copy_from is None) != (rec.copy_to is None):
         fail(line_no, "incomplete copy header (missing copy from or copy to)")
+    if rec.rename_from is not None and rec.copy_from is not None:
+        fail(line_no, "conflicting rename and copy headers in same diff record")
+    if rec.rename_from is not None and rec.rename_from == rec.rename_to:
+        fail(line_no, f"invalid self-rename header: {rec.rename_from}")
+    if rec.copy_from is not None and rec.copy_from == rec.copy_to:
+        fail(line_no, f"invalid self-copy header: {rec.copy_from}")
+
+    if rec.new_file_mode is not None and rec.deleted_file_mode is not None:
+        fail(line_no, "conflicting new file mode and deleted file mode headers")
+    if rec.new_file_mode is not None and any(
+        x is not None
+        for x in (
+            rec.old_mode,
+            rec.new_mode,
+            rec.rename_from,
+            rec.copy_from,
+            rec.similarity,
+            rec.dissimilarity,
+        )
+    ):
+        fail(line_no, "conflicting extended headers with new file mode")
+    if rec.deleted_file_mode is not None and any(
+        x is not None
+        for x in (
+            rec.old_mode,
+            rec.new_mode,
+            rec.rename_from,
+            rec.copy_from,
+            rec.similarity,
+            rec.dissimilarity,
+        )
+    ):
+        fail(line_no, "conflicting extended headers with deleted file mode")
+
     if rec.similarity is not None and rec.rename_from is None and rec.copy_from is None:
         fail(line_no, "similarity index without rename or copy headers")
+    if (rec.rename_from is not None or rec.copy_from is not None) and rec.similarity is None:
+        fail(line_no, "rename or copy header missing similarity index")
+    if rec.dissimilarity is not None and (
+        rec.rename_from is not None or rec.copy_from is not None
+    ):
+        fail(line_no, "conflicting dissimilarity index with rename or copy headers")
+
+    if rec.index_old is not None:
+        assert rec.index_new is not None
+        old_zero = is_all_zeros(rec.index_old)
+        new_zero = is_all_zeros(rec.index_new)
+        if old_zero and new_zero:
+            fail(line_no, "index header cannot have all-zero old and new hashes")
+        if rec.index_old == rec.index_new:
+            fail(line_no, f"index header has identical old and new hashes: {rec.index_old}")
+        if rec.new_file_mode is not None:
+            if not old_zero or new_zero:
+                fail(line_no, "new file mode requires index 0000.....<nonzero>")
+            if rec.index_mode is not None:
+                fail(line_no, f"new file index must not specify a mode: {rec.index_mode}")
+        elif rec.deleted_file_mode is not None:
+            if not new_zero or old_zero:
+                fail(line_no, "deleted file mode requires index <nonzero>..0000...")
+            if rec.index_mode is not None:
+                fail(line_no, f"deleted file index must not specify a mode: {rec.index_mode}")
+        else:
+            if old_zero:
+                fail(line_no, "zero old hash in index header without new file mode")
+            if new_zero:
+                fail(line_no, "zero new hash in index header without deleted file mode")
+            if rec.old_mode is not None:
+                if rec.index_mode is not None:
+                    fail(
+                        line_no,
+                        f"mode change ({rec.old_mode} -> {rec.new_mode}) conflicts with index mode {rec.index_mode}",
+                    )
+            elif rec.index_mode is None:
+                fail(
+                    line_no,
+                    "index header missing file mode for modification without mode change",
+                )
+        if rec.similarity == 100:
+            fail(line_no, "100% similarity rename/copy cannot carry a differing index header")
+
     if rec.rename_from is not None and rec.rename_to is not None:
         if is_counted_path(rec.rename_to) and not is_counted_path(rec.rename_from):
             fail(
@@ -624,13 +783,13 @@ def parse_hunk(line_no: int, line: str, rec: FileRecord) -> None:
     rec.last_hunk_kind = None
 
 
-def match_binary_line(line_no: int, line: str, rec: FileRecord) -> str:
+def match_binary_line(line_no: int, line: str, rec: FileRecord) -> Tuple[str, str]:
     prefix = "Binary files "
     suffix = " differ"
     if not (line.startswith(prefix) and line.endswith(suffix)):
         fail(line_no, f"malformed binary diff line: {line}")
     body = line[len(prefix) : -len(suffix)]
-    matched_dsts: List[str] = []
+    matched: List[Tuple[str, str]] = []
     for s, d in rec.candidates:
         # Creation
         if (
@@ -640,8 +799,19 @@ def match_binary_line(line_no: int, line: str, rec: FileRecord) -> str:
             and rec.rename_from is None
             and rec.copy_from is None
             and rec.old_mode is None
+            and rec.similarity is None
+            and rec.dissimilarity is None
+            and rec.index_mode is None
+            and (
+                rec.index_old is None
+                or (
+                    is_all_zeros(rec.index_old)
+                    and rec.index_new is not None
+                    and not is_empty_blob_hash(rec.index_new, require_full=True)
+                )
+            )
         ):
-            matched_dsts.append(d)
+            matched.append(("/dev/null", d))
         # Deletion
         elif (
             body == f"a/{s} and /dev/null"
@@ -650,23 +820,48 @@ def match_binary_line(line_no: int, line: str, rec: FileRecord) -> str:
             and rec.rename_from is None
             and rec.copy_from is None
             and rec.old_mode is None
+            and rec.similarity is None
+            and rec.dissimilarity is None
+            and rec.index_mode is None
+            and (
+                rec.index_new is None
+                or (
+                    is_all_zeros(rec.index_new)
+                    and rec.index_old is not None
+                    and not is_empty_blob_hash(rec.index_old, require_full=True)
+                )
+            )
         ):
-            matched_dsts.append("/dev/null")
+            matched.append((s, "/dev/null"))
         # Modification / rename / copy
         elif (
             body == f"a/{s} and b/{d}"
             and rec.new_file_mode is None
             and rec.deleted_file_mode is None
+            and rec.similarity != 100
+            and (
+                rec.index_old is None
+                or (
+                    not is_all_zeros(rec.index_old)
+                    and rec.index_new is not None
+                    and not is_all_zeros(rec.index_new)
+                )
+            )
             and (s == d or rec.rename_from is not None or rec.copy_from is not None)
         ):
-            matched_dsts.append(d)
-    if len(matched_dsts) != 1:
-        fail(line_no, f"binary diff paths contradict diff --git header: {line}")
-    return matched_dsts[0]
+            matched.append((s, d))
+    if len(matched) != 1:
+        fail(line_no, f"binary diff paths or metadata contradict diff headers: {line}")
+    return matched[0]
 
 
 def finish_file(
-    line_no: int, rec: FileRecord, records: List[FileRecord], seen_dsts: set, dst_mode: str
+    line_no: int,
+    rec: FileRecord,
+    records: List[FileRecord],
+    seen_srcs: set,
+    seen_dsts: set,
+    dst_mode: str,
 ) -> None:
     if rec.state == "IN_HUNK":
         if rec.old_rem != 0 or rec.new_rem != 0:
@@ -674,6 +869,44 @@ def finish_file(
                 line_no,
                 f"truncated diff hunk (old_rem={rec.old_rem} new_rem={rec.new_rem})",
             )
+        if rec.src_path == "/dev/null":
+            if rec.new_after == 0:
+                fail(line_no, "new file patch has zero destination lines")
+            if rec.index_new is not None and is_empty_blob_hash(rec.index_new, require_full=True):
+                fail(line_no, "new file with full empty-blob hash cannot have a nonempty patch")
+        elif rec.dst_deleted:
+            if rec.old_after == 0:
+                fail(line_no, "deleted file patch has zero source lines")
+            if rec.index_old is not None and is_empty_blob_hash(rec.index_old, require_full=True):
+                fail(
+                    line_no,
+                    "deleted file with full empty-blob hash cannot have a nonempty patch",
+                )
+        else:
+            if (
+                rec.index_old is not None
+                and is_empty_blob_hash(rec.index_old, require_full=True)
+                and rec.old_after > 0
+            ):
+                fail(line_no, "file with full empty-blob old hash cannot have source lines in patch")
+            if (
+                rec.index_new is not None
+                and is_empty_blob_hash(rec.index_new, require_full=True)
+                and rec.new_after > 0
+            ):
+                fail(
+                    line_no,
+                    "file with full empty-blob new hash cannot have destination lines in patch",
+                )
+        consumed_src = (
+            None
+            if (rec.copy_from is not None or rec.src_path in (None, "/dev/null"))
+            else rec.src_path
+        )
+        if consumed_src is not None:
+            if consumed_src in seen_srcs:
+                fail(line_no, f"duplicate source path in diff: {consumed_src}")
+            seen_srcs.add(consumed_src)
         if not rec.dst_deleted and rec.dst_path is not None:
             if rec.dst_path in seen_dsts:
                 fail(line_no, f"duplicate destination path in diff: {rec.dst_path}")
@@ -682,6 +915,15 @@ def finish_file(
         return
 
     if rec.state == "AFTER_BINARY":
+        consumed_src = (
+            None
+            if (rec.copy_from is not None or rec.src_path in (None, "/dev/null"))
+            else rec.src_path
+        )
+        if consumed_src is not None:
+            if consumed_src in seen_srcs:
+                fail(line_no, f"duplicate source path in diff: {consumed_src}")
+            seen_srcs.add(consumed_src)
         if not rec.dst_deleted and rec.dst_path is not None:
             if rec.dst_path in seen_dsts:
                 fail(line_no, f"duplicate destination path in diff: {rec.dst_path}")
@@ -708,6 +950,7 @@ def finish_file(
             rec.similarity == 100
             and rec.rename_from is not None
             and rec.rename_to is not None
+            and rec.rename_from != rec.rename_to
             and rec.index_old is None
             and len(rec.candidates) == 1
         )
@@ -715,12 +958,13 @@ def finish_file(
             rec.similarity == 100
             and rec.copy_from is not None
             and rec.copy_to is not None
+            and rec.copy_from != rec.copy_to
             and rec.index_old is None
             and len(rec.candidates) == 1
         )
         require_full = dst_mode != "stdin"
         is_empty_new = (
-            rec.new_file_mode is not None
+            rec.new_file_mode in REGULAR_GIT_MODES
             and rec.index_old is not None
             and rec.index_new is not None
             and is_all_zeros(rec.index_old)
@@ -728,7 +972,7 @@ def finish_file(
             and len(same_path_candidates) == 1
         )
         is_empty_del = (
-            rec.deleted_file_mode is not None
+            rec.deleted_file_mode in REGULAR_GIT_MODES
             and rec.index_old is not None
             and rec.index_new is not None
             and is_empty_blob_hash(rec.index_old, require_full=require_full)
@@ -736,6 +980,17 @@ def finish_file(
             and len(same_path_candidates) == 1
         )
         if is_mode_only or is_pure_rename or is_pure_copy or is_empty_new or is_empty_del:
+            consumed_src = (
+                rec.rename_from
+                if is_pure_rename
+                else None
+                if (is_pure_copy or is_empty_new)
+                else same_path_candidates[0][0]
+            )
+            if consumed_src is not None:
+                if consumed_src in seen_srcs:
+                    fail(line_no, f"duplicate source path in diff: {consumed_src}")
+                seen_srcs.add(consumed_src)
             if not is_empty_del:
                 meta_dst = (
                     rec.rename_to
@@ -756,6 +1011,7 @@ def finish_file(
 
 def parse_diff(diff_bytes: bytes, dst_mode: str) -> List[FileRecord]:
     records: List[FileRecord] = []
+    seen_srcs: set = set()
     seen_dsts: set = set()
     rec: Optional[FileRecord] = None
     raw_lines = split_git_lines(diff_bytes)
@@ -769,7 +1025,7 @@ def parse_diff(diff_bytes: bytes, dst_mode: str) -> List[FileRecord]:
 
         if rec.state == "FILE_HEADER":
             if line.startswith("diff --git "):
-                finish_file(line_no, rec, records, seen_dsts, dst_mode)
+                finish_file(line_no, rec, records, seen_srcs, seen_dsts, dst_mode)
                 rec = FileRecord(line_no, parse_diff_git_header(line_no, line))
                 continue
 
@@ -777,6 +1033,8 @@ def parse_diff(diff_bytes: bytes, dst_mode: str) -> List[FileRecord]:
             if m:
                 if rec.old_mode is not None or rec.new_file_mode is not None or rec.deleted_file_mode is not None:
                     fail(line_no, f"conflicting or duplicate old mode header: {line}")
+                if m.group(1) not in REGULAR_GIT_MODES:
+                    fail(line_no, f"unsupported old mode header: {line}")
                 rec.old_mode = m.group(1)
                 continue
 
@@ -784,6 +1042,8 @@ def parse_diff(diff_bytes: bytes, dst_mode: str) -> List[FileRecord]:
             if m:
                 if rec.old_mode is None or rec.new_mode is not None or rec.new_file_mode is not None or rec.deleted_file_mode is not None:
                     fail(line_no, f"conflicting or duplicate new mode header: {line}")
+                if m.group(1) not in REGULAR_GIT_MODES:
+                    fail(line_no, f"unsupported new mode header: {line}")
                 rec.new_mode = m.group(1)
                 continue
 
@@ -800,9 +1060,13 @@ def parse_diff(diff_bytes: bytes, dst_mode: str) -> List[FileRecord]:
                         rec.rename_to,
                         rec.copy_from,
                         rec.copy_to,
+                        rec.similarity,
+                        rec.dissimilarity,
                     )
                 ):
                     fail(line_no, f"conflicting or duplicate new file mode header: {line}")
+                if m.group(1) not in VALID_GIT_MODES:
+                    fail(line_no, f"unsupported new file mode header: {line}")
                 rec.candidates = [(s, d) for s, d in rec.candidates if s == d]
                 if not rec.candidates:
                     fail(line_no, f"new file mode contradicts differing diff --git paths: {line}")
@@ -822,9 +1086,13 @@ def parse_diff(diff_bytes: bytes, dst_mode: str) -> List[FileRecord]:
                         rec.rename_to,
                         rec.copy_from,
                         rec.copy_to,
+                        rec.similarity,
+                        rec.dissimilarity,
                     )
                 ):
                     fail(line_no, f"conflicting or duplicate deleted file mode header: {line}")
+                if m.group(1) not in VALID_GIT_MODES:
+                    fail(line_no, f"unsupported deleted file mode header: {line}")
                 rec.candidates = [(s, d) for s, d in rec.candidates if s == d]
                 if not rec.candidates:
                     fail(line_no, f"deleted file mode contradicts differing diff --git paths: {line}")
@@ -834,7 +1102,13 @@ def parse_diff(diff_bytes: bytes, dst_mode: str) -> List[FileRecord]:
             m = RE_SIMILARITY.match(line)
             if m:
                 val = int(m.group(1))
-                if rec.similarity is not None or rec.dissimilarity is not None or val > 100:
+                if (
+                    rec.similarity is not None
+                    or rec.dissimilarity is not None
+                    or rec.new_file_mode is not None
+                    or rec.deleted_file_mode is not None
+                    or val > 100
+                ):
                     fail(line_no, f"invalid or duplicate similarity index header: {line}")
                 rec.similarity = val
                 continue
@@ -842,7 +1116,15 @@ def parse_diff(diff_bytes: bytes, dst_mode: str) -> List[FileRecord]:
             m = RE_DISSIMILARITY.match(line)
             if m:
                 val = int(m.group(1))
-                if rec.similarity is not None or rec.dissimilarity is not None or val > 100:
+                if (
+                    rec.similarity is not None
+                    or rec.dissimilarity is not None
+                    or rec.new_file_mode is not None
+                    or rec.deleted_file_mode is not None
+                    or rec.rename_from is not None
+                    or rec.copy_from is not None
+                    or val > 100
+                ):
                     fail(line_no, f"invalid or duplicate dissimilarity index header: {line}")
                 rec.dissimilarity = val
                 continue
@@ -857,6 +1139,7 @@ def parse_diff(diff_bytes: bytes, dst_mode: str) -> List[FileRecord]:
                         rec.copy_to,
                         rec.new_file_mode,
                         rec.deleted_file_mode,
+                        rec.dissimilarity,
                     )
                 ):
                     fail(line_no, f"conflicting or duplicate rename from header: {line}")
@@ -877,6 +1160,7 @@ def parse_diff(diff_bytes: bytes, dst_mode: str) -> List[FileRecord]:
                         rec.copy_to,
                         rec.new_file_mode,
                         rec.deleted_file_mode,
+                        rec.dissimilarity,
                     )
                 ):
                     fail(line_no, f"conflicting or duplicate rename to header: {line}")
@@ -897,6 +1181,7 @@ def parse_diff(diff_bytes: bytes, dst_mode: str) -> List[FileRecord]:
                         rec.rename_to,
                         rec.new_file_mode,
                         rec.deleted_file_mode,
+                        rec.dissimilarity,
                     )
                 ):
                     fail(line_no, f"conflicting or duplicate copy from header: {line}")
@@ -917,6 +1202,7 @@ def parse_diff(diff_bytes: bytes, dst_mode: str) -> List[FileRecord]:
                         rec.rename_to,
                         rec.new_file_mode,
                         rec.deleted_file_mode,
+                        rec.dissimilarity,
                     )
                 ):
                     fail(line_no, f"conflicting or duplicate copy to header: {line}")
@@ -947,10 +1233,8 @@ def parse_diff(diff_bytes: bytes, dst_mode: str) -> List[FileRecord]:
                     or len(new_h) > len(EMPTY_BLOB_SHA256)
                 ):
                     fail(line_no, f"invalid object hash length in index header: {line}")
-                if rec.new_file_mode is not None and not is_all_zeros(old_h):
-                    fail(line_no, f"new file index must start from zero hash: {line}")
-                if rec.deleted_file_mode is not None and not is_all_zeros(new_h):
-                    fail(line_no, f"deleted file index must end in zero hash: {line}")
+                if mode_h is not None and mode_h not in VALID_GIT_MODES:
+                    fail(line_no, f"unsupported mode in index header: {line}")
                 rec.index_old = old_h
                 rec.index_new = new_h
                 rec.index_mode = mode_h
@@ -958,6 +1242,8 @@ def parse_diff(diff_bytes: bytes, dst_mode: str) -> List[FileRecord]:
 
             if line.startswith("--- "):
                 validate_extended_headers(line_no, rec)
+                if rec.similarity == 100:
+                    fail(line_no, "100% similarity rename/copy cannot carry a text patch")
                 src_hdr = strip_single_trailing_tab(line[4:])
                 if src_hdr == "/dev/null":
                     if any(
@@ -968,9 +1254,18 @@ def parse_diff(diff_bytes: bytes, dst_mode: str) -> List[FileRecord]:
                             rec.copy_from,
                             rec.old_mode,
                             rec.new_mode,
+                            rec.similarity,
+                            rec.dissimilarity,
+                            rec.index_mode,
                         )
                     ):
                         fail(line_no, f"--- /dev/null contradicts extended headers: {line}")
+                    if rec.index_old is not None and not is_all_zeros(rec.index_old):
+                        fail(line_no, f"--- /dev/null contradicts non-zero index old hash: {line}")
+                    if rec.index_new is not None and is_empty_blob_hash(
+                        rec.index_new, require_full=True
+                    ):
+                        fail(line_no, "new file with full empty-blob hash cannot have a text patch")
                     rec.candidates = [(s, d) for s, d in rec.candidates if s == d]
                     if not rec.candidates:
                         fail(line_no, f"--- /dev/null contradicts differing diff --git paths: {line}")
@@ -990,7 +1285,8 @@ def parse_diff(diff_bytes: bytes, dst_mode: str) -> List[FileRecord]:
 
             if line.startswith("Binary files ") and line.endswith(" differ"):
                 validate_extended_headers(line_no, rec)
-                bin_dst = match_binary_line(line_no, line, rec)
+                bin_src, bin_dst = match_binary_line(line_no, line, rec)
+                rec.src_path = bin_src
                 if bin_dst == "/dev/null":
                     rec.dst_path = "/dev/null"
                     rec.dst_deleted = True
@@ -1007,7 +1303,7 @@ def parse_diff(diff_bytes: bytes, dst_mode: str) -> List[FileRecord]:
 
         if rec.state == "AFTER_BINARY":
             if line.startswith("diff --git "):
-                finish_file(line_no, rec, records, seen_dsts, dst_mode)
+                finish_file(line_no, rec, records, seen_srcs, seen_dsts, dst_mode)
                 rec = FileRecord(line_no, parse_diff_git_header(line_no, line))
                 continue
             fail(line_no, f"unexpected line after binary diff entry: {line}")
@@ -1027,9 +1323,18 @@ def parse_diff(diff_bytes: bytes, dst_mode: str) -> List[FileRecord]:
                         rec.copy_from,
                         rec.old_mode,
                         rec.new_mode,
+                        rec.similarity,
+                        rec.dissimilarity,
+                        rec.index_mode,
                     )
                 ):
                     fail(line_no, f"+++ /dev/null contradicts extended headers: {line}")
+                if rec.index_new is not None and not is_all_zeros(rec.index_new):
+                    fail(line_no, f"+++ /dev/null contradicts non-zero index new hash: {line}")
+                if rec.index_old is not None and is_empty_blob_hash(
+                    rec.index_old, require_full=True
+                ):
+                    fail(line_no, "deleted file with full empty-blob hash cannot have a text patch")
                 rec.candidates = [(s, d) for s, d in rec.candidates if s == d]
                 if len(rec.candidates) != 1:
                     fail(line_no, f"+++ /dev/null contradicts diff --git header: {line}")
@@ -1114,7 +1419,7 @@ def parse_diff(diff_bytes: bytes, dst_mode: str) -> List[FileRecord]:
                 parse_hunk(line_no, line, rec)
                 continue
             if line.startswith("diff --git "):
-                finish_file(line_no, rec, records, seen_dsts, dst_mode)
+                finish_file(line_no, rec, records, seen_srcs, seen_dsts, dst_mode)
                 rec = FileRecord(line_no, parse_diff_git_header(line_no, line))
                 continue
             fail(line_no, f"unexpected line after completed diff hunk: {line}")
@@ -1122,7 +1427,7 @@ def parse_diff(diff_bytes: bytes, dst_mode: str) -> List[FileRecord]:
         fail(line_no, f"internal parser state error: {rec.state}")
 
     if rec is not None:
-        finish_file(len(raw_lines), rec, records, seen_dsts, dst_mode)
+        finish_file(len(raw_lines), rec, records, seen_srcs, seen_dsts, dst_mode)
 
     return records
 
@@ -1171,11 +1476,8 @@ def verify_and_lex_lines(rec: FileRecord, dst_lines: List[bytes], source_desc: s
             )
         if dst_lines[lineno - 1] != expected:
             raise RuntimeError(f"diff content mismatch at {source_desc}:{lineno}")
-    lexer = RustLexer()
-    code_flags = [
-        lexer.feed_line(raw.decode("utf-8", errors="surrogateescape"))
-        for raw in dst_lines
-    ]
+    code_flags = lex_rust_lines(dst_lines, complete=True)
+    assert code_flags is not None
     return sum(1 for lineno, _ in rec.added_lines if code_flags[lineno - 1])
 
 
@@ -1199,13 +1501,13 @@ def count_stdin_record(rec: FileRecord) -> int:
     assert rec.dst_path is not None
     max_added = max(lineno for lineno, _ in rec.added_lines)
     if all(n in rec.dst_seen for n in range(1, max_added + 1)):
-        prefix_lines = [rec.dst_seen[n] for n in range(1, max_added + 1)]
-        lexer = RustLexer()
-        code_flags = [
-            lexer.feed_line(raw.decode("utf-8", errors="surrogateescape"))
-            for raw in prefix_lines
-        ]
-        return sum(1 for lineno, _ in rec.added_lines if code_flags[lineno - 1])
+        end = max_added
+        while end + 1 in rec.dst_seen:
+            end += 1
+        prefix_lines = [rec.dst_seen[n] for n in range(1, end + 1)]
+        code_flags = lex_rust_lines(prefix_lines, complete=(rec.src_path == "/dev/null"))
+        if code_flags is not None:
+            return sum(1 for lineno, _ in rec.added_lines if code_flags[lineno - 1])
 
     if rec.index_new is not None and not is_all_zeros(rec.index_new):
         blob = load_stdin_blob(rec.index_new)
@@ -1216,7 +1518,12 @@ def count_stdin_record(rec: FileRecord) -> int:
                 f"{rec.dst_path} (blob {rec.index_new})",
             )
 
-    missing = next(n for n in range(1, max_added + 1) if n not in rec.dst_seen)
+    missing = next((n for n in range(1, max_added + 1) if n not in rec.dst_seen), None)
+    if missing is None:
+        raise RuntimeError(
+            f"partial --stdin diff for {rec.dst_path} has ambiguous initial #! header "
+            f"(provide full destination file or run in a repository containing the destination blob)"
+        )
     raise RuntimeError(
         f"partial --stdin diff for {rec.dst_path} omits destination line {missing} "
         f"before added line {max_added}, so lexical state cannot be established "
