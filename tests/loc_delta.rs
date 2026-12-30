@@ -141,7 +141,33 @@ fn run_script_stdin_in(cwd: Option<&Path>, args: &[&str], input: &str) -> Output
 }
 
 fn run_script_stdin(args: &[&str], input: &str) -> Output {
-    run_script_stdin_in(None, args, input)
+    let tmp = std::env::temp_dir();
+    let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = tmp.join(format!(
+        "routediff-loc-delta-nongit-{}-{id}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create non-git temp dir");
+    let mut cmd = Command::new("bash");
+    clear_git_repo_env(&mut cmd);
+    cmd.current_dir(&dir)
+        .env("GIT_CEILING_DIRECTORIES", &tmp)
+        .arg(script_path())
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().expect("spawn loc-delta.sh");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(input.as_bytes())
+        .expect("write stdin");
+    let out = child.wait_with_output().expect("wait");
+    let _ = fs::remove_dir_all(&dir);
+    out
 }
 
 #[test]
@@ -1142,6 +1168,35 @@ fn short_core_abbrev_handles_new_deleted_and_empty_files() {
         String::from_utf8_lossy(&stdin_out.stdout).contains("1 non-test src/ lines added"),
         "stdout={}",
         String::from_utf8_lossy(&stdin_out.stdout)
+    );
+
+    // Repository-backed --stdin diff generated under core.abbrev=5 also passes.
+    let abbrev_diff = repo.git(&[
+        "-c",
+        "diff.noprefix=false",
+        "diff",
+        "--no-color",
+        "--unified=3",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "HEAD~1",
+        "HEAD",
+    ]);
+    let abbrev_stdin = run_script_stdin_in(
+        Some(repo.path()),
+        &["--stdin"],
+        &String::from_utf8_lossy(&abbrev_diff.stdout),
+    );
+    assert_eq!(
+        abbrev_stdin.status.code(),
+        Some(0),
+        "repo-backed core.abbrev=5 stdin diff must pass; stderr={}",
+        String::from_utf8_lossy(&abbrev_stdin.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&abbrev_stdin.stdout).contains("2 non-test src/ lines added"),
+        "stdout={}",
+        String::from_utf8_lossy(&abbrev_stdin.stdout)
     );
 }
 
@@ -2559,5 +2614,416 @@ fn rejects_context_only_hunks_and_post_eof_no_newline_lines() {
         "false no-newline marker on newline-terminated blob must exit 2; stdout={}, stderr={}",
         String::from_utf8_lossy(&end_out.stdout),
         String::from_utf8_lossy(&end_out.stderr)
+    );
+}
+
+#[test]
+fn stdin_verifies_available_blob_even_for_continuous_prefix_from_line_one() {
+    let repo = TempRepo::new("stdin-line1-blob-verify");
+
+    // Seed a newline-terminated multi-line file where edits happen near line 1 while
+    // trailing lines remain untouched (mirrors src/lib.rs with -U3).
+    repo.write_file(
+        "src/lib.rs",
+        concat!(
+            "//! header doc\n",
+            "\n",
+            "pub fn version() -> &'static str {\n",
+            "    \"0.1.0\"\n",
+            "}\n",
+            "\n",
+            "pub fn keep_a() -> usize { 1 }\n",
+            "pub fn keep_b() -> usize { 2 }\n",
+            "pub fn keep_c() -> usize { 3 }\n",
+            "pub fn keep_d() -> usize { 4 }\n",
+            "pub fn keep_e() -> usize { 5 }\n",
+            "pub fn keep_f() -> usize { 6 }\n",
+        ),
+    );
+    repo.git(&["add", "src/lib.rs"]);
+    repo.git(&["commit", "-m", "seed lib.rs"]);
+
+    repo.write_file(
+        "src/lib.rs",
+        concat!(
+            "//! header doc\n",
+            "\n",
+            "pub mod model;\n",
+            "pub const A: usize = 1;\n",
+            "pub const B: usize = 2;\n",
+            "pub const C: usize = 3;\n",
+            "pub const D: usize = 4;\n",
+            "\n",
+            "pub fn version() -> &'static str {\n",
+            "    \"0.1.0\"\n",
+            "}\n",
+            "\n",
+            "pub fn keep_a() -> usize { 1 }\n",
+            "pub fn keep_b() -> usize { 2 }\n",
+            "pub fn keep_c() -> usize { 3 }\n",
+            "pub fn keep_d() -> usize { 4 }\n",
+            "pub fn keep_e() -> usize { 5 }\n",
+            "pub fn keep_f() -> usize { 6 }\n",
+        ),
+    );
+    repo.git(&["add", "src/lib.rs"]);
+    repo.git(&["commit", "-m", "add 5 code lines near top"]);
+
+    let old_blob = String::from_utf8(repo.git(&["rev-parse", "HEAD~1:src/lib.rs"]).stdout)
+        .expect("UTF-8 old blob hash")
+        .trim()
+        .to_string();
+    let new_blob = String::from_utf8(repo.git(&["rev-parse", "HEAD:src/lib.rs"]).stdout)
+        .expect("UTF-8 new blob hash")
+        .trim()
+        .to_string();
+
+    // Genuine -U3 diffs (both --full-index and abbreviated) start at line 1 and pass with 5 lines.
+    for extra_args in [&["--full-index"][..], &[][..]] {
+        let mut args = vec![
+            "-c",
+            "diff.noprefix=false",
+            "diff",
+            "--no-color",
+            "--unified=3",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+        ];
+        args.extend_from_slice(extra_args);
+        args.extend_from_slice(&["HEAD~1", "HEAD", "--", "src/lib.rs"]);
+        let diff_out = repo.git(&args);
+        let diff_str = String::from_utf8_lossy(&diff_out.stdout);
+        assert!(
+            diff_str.contains("@@ -1,5 +1,11 @@"),
+            "expected hunk starting at line 1 and ending before EOF, got:\n{diff_str}"
+        );
+
+        let ok_inside = run_script_stdin_in(Some(repo.path()), &["--stdin"], &diff_str);
+        assert_eq!(
+            ok_inside.status.code(),
+            Some(0),
+            "genuine -U3 diff inside repo must pass; stderr={}",
+            String::from_utf8_lossy(&ok_inside.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&ok_inside.stdout).contains("5 non-test src/ lines added"),
+            "stdout={}",
+            String::from_utf8_lossy(&ok_inside.stdout)
+        );
+
+        let ok_outside = run_script_stdin(&["--stdin"], &diff_str);
+        assert_eq!(
+            ok_outside.status.code(),
+            Some(0),
+            "genuine -U3 diff outside repo must pass; stderr={}",
+            String::from_utf8_lossy(&ok_outside.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&ok_outside.stdout).contains("5 non-test src/ lines added"),
+            "stdout={}",
+            String::from_utf8_lossy(&ok_outside.stdout)
+        );
+
+        // 1. Premature EOF marker appended to real -U3 diff starting at line 1 must fail closed (exit 2).
+        let premature_eof = format!("{diff_str}\\ No newline at end of file\n");
+        let prem_out = run_script_stdin_in(Some(repo.path()), &["--stdin"], &premature_eof);
+        assert_eq!(
+            prem_out.status.code(),
+            Some(2),
+            "premature EOF marker on repo-backed -U3 diff must exit 2; stdout={}, stderr={}",
+            String::from_utf8_lossy(&prem_out.stdout),
+            String::from_utf8_lossy(&prem_out.stderr)
+        );
+    }
+
+    // 2. Shortened hunk starting at line 1 with real index header + premature EOF marker must exit 2.
+    let shortened_with_eof = format!(
+        concat!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "index {old_blob}..{new_blob} 100644\n",
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -1,2 +1,3 @@\n",
+            " //! header doc\n",
+            " \n",
+            "+pub mod model;\n",
+            "\\ No newline at end of file\n",
+        ),
+        old_blob = old_blob,
+        new_blob = new_blob,
+    );
+    let short_eof_inside =
+        run_script_stdin_in(Some(repo.path()), &["--stdin"], &shortened_with_eof);
+    assert_eq!(
+        short_eof_inside.status.code(),
+        Some(2),
+        "shortened hunk with real index + false EOF must exit 2 inside repo; stdout={}, stderr={}",
+        String::from_utf8_lossy(&short_eof_inside.stdout),
+        String::from_utf8_lossy(&short_eof_inside.stderr)
+    );
+
+    // Same shortened patch outside the repo (blob unavailable) preserves standalone patch handling.
+    let short_eof_outside = run_script_stdin(&["--stdin"], &shortened_with_eof);
+    assert_eq!(
+        short_eof_outside.status.code(),
+        Some(0),
+        "standalone patch when blob is unavailable must still pass; stderr={}",
+        String::from_utf8_lossy(&short_eof_outside.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&short_eof_outside.stdout).contains("1 non-test src/ lines added"),
+        "stdout={}",
+        String::from_utf8_lossy(&short_eof_outside.stdout)
+    );
+
+    // 3. Even when only the destination blob is available (fake old hash) with premature EOF, exit 2.
+    let fake_old_premature = format!(
+        concat!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "index 1111111111111111111111111111111111111111..{new_blob} 100644\n",
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -1,2 +1,3 @@\n",
+            " //! header doc\n",
+            " \n",
+            "+pub mod model;\n",
+            "\\ No newline at end of file\n",
+        ),
+        new_blob = new_blob,
+    );
+    let fake_old_out = run_script_stdin_in(Some(repo.path()), &["--stdin"], &fake_old_premature);
+    assert_eq!(
+        fake_old_out.status.code(),
+        Some(2),
+        "premature EOF against available dst blob (even with unknown old hash) must exit 2; stdout={}, stderr={}",
+        String::from_utf8_lossy(&fake_old_out.stdout),
+        String::from_utf8_lossy(&fake_old_out.stderr)
+    );
+
+    // 4. Shortened hunk with real index hashes WITHOUT EOF marker also fails closed against repo blobs.
+    let shortened_no_eof = format!(
+        concat!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "index {old_blob}..{new_blob} 100644\n",
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -1,2 +1,3 @@\n",
+            " //! header doc\n",
+            " \n",
+            "+pub mod model;\n",
+        ),
+        old_blob = old_blob,
+        new_blob = new_blob,
+    );
+    let short_no_eof_out = run_script_stdin_in(Some(repo.path()), &["--stdin"], &shortened_no_eof);
+    assert_eq!(
+        short_no_eof_out.status.code(),
+        Some(2),
+        "shortened hunk contradicting available old/new blobs must exit 2; stdout={}, stderr={}",
+        String::from_utf8_lossy(&short_no_eof_out.stdout),
+        String::from_utf8_lossy(&short_no_eof_out.stderr)
+    );
+
+    // 5. Tampered context line at line 1 (`/*`) with real index header fails closed against repo blobs.
+    let tampered_ctx_diff = repo.git(&[
+        "-c",
+        "diff.noprefix=false",
+        "diff",
+        "--no-color",
+        "--full-index",
+        "--unified=3",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "HEAD~1",
+        "HEAD",
+        "--",
+        "src/lib.rs",
+    ]);
+    let tampered_ctx = String::from_utf8_lossy(&tampered_ctx_diff.stdout).replacen(
+        " //! header doc\n",
+        " /*\n",
+        1,
+    );
+    let tampered_ctx_out = run_script_stdin_in(Some(repo.path()), &["--stdin"], &tampered_ctx);
+    assert_eq!(
+        tampered_ctx_out.status.code(),
+        Some(2),
+        "tampered line-1 context against real index blob must exit 2; stdout={}, stderr={}",
+        String::from_utf8_lossy(&tampered_ctx_out.stdout),
+        String::from_utf8_lossy(&tampered_ctx_out.stderr)
+    );
+
+    // 6. Tampered deletion-only hunk with real index header fails closed against repo blobs.
+    let fake_del_only = format!(
+        concat!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "index {old_blob}..{new_blob} 100644\n",
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -1,3 +1,2 @@\n",
+            " //! header doc\n",
+            "-\n",
+            " pub fn version() -> &'static str {{\n",
+        ),
+        old_blob = old_blob,
+        new_blob = new_blob,
+    );
+    let fake_del_out = run_script_stdin_in(Some(repo.path()), &["--stdin"], &fake_del_only);
+    assert_eq!(
+        fake_del_out.status.code(),
+        Some(2),
+        "forged deletion-only hunk contradicting real index blobs must exit 2; stdout={}, stderr={}",
+        String::from_utf8_lossy(&fake_del_out.stdout),
+        String::from_utf8_lossy(&fake_del_out.stderr)
+    );
+
+    // 7. False EOF marker on a newline-terminated blob with full-file diff starting at line 1 must exit 2.
+    let full_ctx = repo.git(&[
+        "-c",
+        "diff.noprefix=false",
+        "diff",
+        "--no-color",
+        "--full-index",
+        "--unified=100",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "HEAD~1",
+        "HEAD",
+        "--",
+        "src/lib.rs",
+    ]);
+    let full_ctx_str = String::from_utf8_lossy(&full_ctx.stdout);
+    let false_eof_full = format!("{full_ctx_str}\\ No newline at end of file\n");
+    let false_eof_out = run_script_stdin_in(Some(repo.path()), &["--stdin"], &false_eof_full);
+    assert_eq!(
+        false_eof_out.status.code(),
+        Some(2),
+        "false no-newline marker at full blob EOF on newline-terminated blob must exit 2; stdout={}, stderr={}",
+        String::from_utf8_lossy(&false_eof_out.stdout),
+        String::from_utf8_lossy(&false_eof_out.stderr)
+    );
+
+    // 8. New file starting at line 1: false EOF on newline-terminated blob and truncated hunk both exit 2.
+    repo.write_file(
+        "src/fresh.rs",
+        "pub const F1: usize = 1;\npub const F2: usize = 2;\npub const F3: usize = 3;\n",
+    );
+    repo.git(&["add", "src/fresh.rs"]);
+    repo.git(&["commit", "-m", "add newline-terminated fresh.rs"]);
+    let fresh_diff = repo.git(&[
+        "-c",
+        "diff.noprefix=false",
+        "diff",
+        "--no-color",
+        "--full-index",
+        "--unified=3",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "HEAD~1",
+        "HEAD",
+        "--",
+        "src/fresh.rs",
+    ]);
+    let fresh_str = String::from_utf8_lossy(&fresh_diff.stdout);
+    let fresh_ok = run_script_stdin_in(Some(repo.path()), &["--stdin"], &fresh_str);
+    assert_eq!(
+        fresh_ok.status.code(),
+        Some(0),
+        "genuine new-file diff inside repo must pass; stderr={}",
+        String::from_utf8_lossy(&fresh_ok.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&fresh_ok.stdout).contains("3 non-test src/ lines added"),
+        "stdout={}",
+        String::from_utf8_lossy(&fresh_ok.stdout)
+    );
+
+    let fresh_false_eof = format!("{fresh_str}\\ No newline at end of file\n");
+    let fresh_eof_out = run_script_stdin_in(Some(repo.path()), &["--stdin"], &fresh_false_eof);
+    assert_eq!(
+        fresh_eof_out.status.code(),
+        Some(2),
+        "false no-newline marker on newline-terminated new file must exit 2; stdout={}, stderr={}",
+        String::from_utf8_lossy(&fresh_eof_out.stdout),
+        String::from_utf8_lossy(&fresh_eof_out.stderr)
+    );
+
+    let fresh_blob = String::from_utf8(repo.git(&["rev-parse", "HEAD:src/fresh.rs"]).stdout)
+        .expect("UTF-8 fresh blob hash")
+        .trim()
+        .to_string();
+    let fresh_truncated = format!(
+        concat!(
+            "diff --git a/src/fresh.rs b/src/fresh.rs\n",
+            "new file mode 100644\n",
+            "index 0000000000000000000000000000000000000000..{fresh_blob}\n",
+            "--- /dev/null\n",
+            "+++ b/src/fresh.rs\n",
+            "@@ -0,0 +1,1 @@\n",
+            "+pub const F1: usize = 1;\n",
+        ),
+        fresh_blob = fresh_blob,
+    );
+    let fresh_trunc_out = run_script_stdin_in(Some(repo.path()), &["--stdin"], &fresh_truncated);
+    assert_eq!(
+        fresh_trunc_out.status.code(),
+        Some(2),
+        "truncated new-file hunk against available blob must exit 2; stdout={}, stderr={}",
+        String::from_utf8_lossy(&fresh_trunc_out.stdout),
+        String::from_utf8_lossy(&fresh_trunc_out.stderr)
+    );
+
+    // 9. Genuine no-newline file starting at line 1 passes inside and outside repo;
+    //    stripping its `\ No newline at end of file` marker fails closed inside repo.
+    repo.write_file(
+        "src/no_nl_top.rs",
+        "pub const N1: usize = 1;\npub const N2: usize = 2;",
+    );
+    repo.git(&["add", "src/no_nl_top.rs"]);
+    repo.git(&["commit", "-m", "add no-newline file"]);
+    let nonl_diff = repo.git(&[
+        "-c",
+        "diff.noprefix=false",
+        "diff",
+        "--no-color",
+        "--full-index",
+        "--unified=3",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "HEAD~1",
+        "HEAD",
+        "--",
+        "src/no_nl_top.rs",
+    ]);
+    let nonl_str = String::from_utf8_lossy(&nonl_diff.stdout);
+    let nonl_ok_in = run_script_stdin_in(Some(repo.path()), &["--stdin"], &nonl_str);
+    assert_eq!(
+        nonl_ok_in.status.code(),
+        Some(0),
+        "genuine no-newline diff inside repo must pass; stderr={}",
+        String::from_utf8_lossy(&nonl_ok_in.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&nonl_ok_in.stdout).contains("2 non-test src/ lines added"),
+        "stdout={}",
+        String::from_utf8_lossy(&nonl_ok_in.stdout)
+    );
+    let nonl_ok_out = run_script_stdin(&["--stdin"], &nonl_str);
+    assert_eq!(
+        nonl_ok_out.status.code(),
+        Some(0),
+        "genuine no-newline diff outside repo must pass; stderr={}",
+        String::from_utf8_lossy(&nonl_ok_out.stderr)
+    );
+
+    let stripped_marker = nonl_str.replace("\\ No newline at end of file\n", "");
+    assert_ne!(stripped_marker, nonl_str);
+    let missing_eof_out = run_script_stdin_in(Some(repo.path()), &["--stdin"], &stripped_marker);
+    assert_eq!(
+        missing_eof_out.status.code(),
+        Some(2),
+        "missing no-newline marker on no-newline blob must exit 2; stdout={}, stderr={}",
+        String::from_utf8_lossy(&missing_eof_out.stdout),
+        String::from_utf8_lossy(&missing_eof_out.stderr)
     );
 }

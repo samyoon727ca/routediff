@@ -608,6 +608,7 @@ class FileRecord:
         self.dst_eof: bool = False
         self.added_lines: List[Tuple[int, bytes]] = []
         self.dst_seen: Dict[int, bytes] = {}
+        self.hunks: List[Tuple[int, int, int, int, List[Tuple[str, bytes]]]] = []
 
     def effective_dst_mode(self) -> Optional[str]:
         return self.new_file_mode or self.new_mode or self.index_mode
@@ -816,6 +817,7 @@ def parse_hunk(line_no: int, line: str, rec: FileRecord) -> None:
     rec.dst_line = new_start
     rec.last_hunk_kind = None
     rec.hunk_has_change = False
+    rec.hunks.append((old_start, old_count, new_start, new_count, []))
 
 
 def match_binary_line(line_no: int, line: str, rec: FileRecord) -> Tuple[str, str]:
@@ -1426,6 +1428,7 @@ def parse_diff(diff_bytes: bytes, dst_mode: str) -> List[FileRecord]:
                     if rec.counted:
                         rec.added_lines.append((rec.dst_line, payload))
                         rec.dst_seen[rec.dst_line] = payload
+                    rec.hunks[-1][4].append(("+", payload))
                     rec.dst_line += 1
                     rec.last_hunk_kind = "+"
                     rec.hunk_has_change = True
@@ -1436,6 +1439,7 @@ def parse_diff(diff_bytes: bytes, dst_mode: str) -> List[FileRecord]:
                     rec.old_rem -= 1
                     if rec.old_rem < 0:
                         fail(line_no, "hunk removed-line count exceeded header")
+                    rec.hunks[-1][4].append(("-", payload))
                     rec.last_hunk_kind = "-"
                     rec.hunk_has_change = True
                     continue
@@ -1448,6 +1452,7 @@ def parse_diff(diff_bytes: bytes, dst_mode: str) -> List[FileRecord]:
                         fail(line_no, "hunk context-line count exceeded header")
                     if rec.counted:
                         rec.dst_seen[rec.dst_line] = payload
+                    rec.hunks[-1][4].append((" ", payload))
                     rec.dst_line += 1
                     rec.last_hunk_kind = " "
                     continue
@@ -1505,11 +1510,16 @@ def load_destination_bytes(dst_mode: str, dst_rev: str, repo_root: str, dst_path
     raise RuntimeError(f"unsupported destination mode: {dst_mode}")
 
 
-def verify_and_lex_lines(rec: FileRecord, dst_bytes: bytes, source_desc: str) -> int:
+def verify_dst_bytes(rec: FileRecord, dst_bytes: bytes, source_desc: str) -> List[bytes]:
     dst_lines = split_git_lines(dst_bytes)
     if rec.new_after > len(dst_lines):
         raise RuntimeError(
             f"hunk destination end {rec.new_after} out of range for {source_desc} ({len(dst_lines)} lines)"
+        )
+    if rec.src_path == "/dev/null" and rec.new_after != len(dst_lines):
+        raise RuntimeError(
+            f"new file hunk destination end {rec.new_after} does not match "
+            f"{source_desc} length ({len(dst_lines)} lines)"
         )
     if rec.dst_eof:
         if rec.new_after != len(dst_lines):
@@ -1521,54 +1531,208 @@ def verify_and_lex_lines(rec: FileRecord, dst_bytes: bytes, source_desc: str) ->
             raise RuntimeError(
                 f"no-newline EOF marker contradicts trailing newline in {source_desc}"
             )
-    for lineno, expected in rec.dst_seen.items():
-        if lineno < 1 or lineno > len(dst_lines):
+    saw_last_dst = False
+    for _, _, new_start, _, ops in rec.hunks:
+        lineno = new_start
+        for kind, payload in ops:
+            if kind in ("+", " "):
+                if lineno < 1 or lineno > len(dst_lines):
+                    raise RuntimeError(
+                        f"destination line {lineno} out of range for {source_desc} ({len(dst_lines)} lines)"
+                    )
+                if dst_lines[lineno - 1] != payload:
+                    raise RuntimeError(f"diff content mismatch at {source_desc}:{lineno}")
+                if lineno == len(dst_lines):
+                    saw_last_dst = True
+                lineno += 1
+    if not rec.dst_eof and saw_last_dst and dst_bytes and not dst_bytes.endswith(b"\n"):
+        raise RuntimeError(
+            f"missing no-newline EOF marker at destination line {len(dst_lines)} for {source_desc}"
+        )
+    return dst_lines
+
+
+def verify_patch_reconstructs_dst(
+    rec: FileRecord, src_bytes: bytes, dst_bytes: bytes, source_desc: str
+) -> None:
+    src_lines = split_git_lines(src_bytes)
+    src_no_nl = bool(src_bytes) and not src_bytes.endswith(b"\n")
+    out_lines: List[bytes] = []
+    src_pos = 0
+    dst_pos = 0
+
+    for old_start, old_count, new_start, new_count, ops in rec.hunks:
+        old_before = old_start - 1 if old_count > 0 else old_start
+        new_before = new_start - 1 if new_count > 0 else new_start
+        gap = old_before - src_pos
+        if gap < 0 or gap != new_before - dst_pos:
+            raise RuntimeError(f"inconsistent hunk offset while verifying {source_desc}")
+        if src_pos + gap > len(src_lines):
             raise RuntimeError(
-                f"destination line {lineno} out of range for {source_desc} ({len(dst_lines)} lines)"
+                f"hunk source range out of bounds for {source_desc} ({len(src_lines)} source lines)"
             )
-        if dst_lines[lineno - 1] != expected:
-            raise RuntimeError(f"diff content mismatch at {source_desc}:{lineno}")
+        out_lines.extend(src_lines[src_pos : src_pos + gap])
+        src_pos += gap
+        dst_pos += gap
+        for kind, payload in ops:
+            if kind == "-":
+                if src_pos >= len(src_lines) or src_lines[src_pos] != payload:
+                    raise RuntimeError(
+                        f"source line mismatch at line {src_pos + 1} while verifying {source_desc}"
+                    )
+                src_pos += 1
+            elif kind == " ":
+                if src_pos >= len(src_lines) or src_lines[src_pos] != payload:
+                    raise RuntimeError(
+                        f"context line mismatch at source line {src_pos + 1} while verifying {source_desc}"
+                    )
+                out_lines.append(payload)
+                src_pos += 1
+                dst_pos += 1
+            elif kind == "+":
+                out_lines.append(payload)
+                dst_pos += 1
+
+    if src_pos > len(src_lines):
+        raise RuntimeError(
+            f"patch source end {src_pos} out of range for {source_desc} ({len(src_lines)} source lines)"
+        )
+    tail_count = len(src_lines) - src_pos
+    if rec.src_eof and tail_count > 0:
+        raise RuntimeError(
+            f"source no-newline EOF marker at line {src_pos} does not match "
+            f"{source_desc} source length ({len(src_lines)} lines)"
+        )
+    if rec.dst_eof and tail_count > 0:
+        raise RuntimeError(
+            f"destination no-newline EOF marker precedes {tail_count} unchanged trailing line(s) in {source_desc}"
+        )
+    if tail_count == 0 and rec.src_eof != src_no_nl:
+        raise RuntimeError(
+            f"source no-newline EOF state contradicts source blob trailing newline in {source_desc}"
+        )
+    if tail_count > 0:
+        out_lines.extend(src_lines[src_pos:])
+
+    if not out_lines:
+        if rec.dst_eof:
+            raise RuntimeError(f"no-newline EOF marker on empty destination in {source_desc}")
+        reconstructed = b""
+    else:
+        dst_no_nl = src_no_nl if tail_count > 0 else rec.dst_eof
+        reconstructed = b"\n".join(out_lines) + (b"" if dst_no_nl else b"\n")
+
+    if reconstructed != dst_bytes:
+        raise RuntimeError(
+            f"patch hunks do not reconstruct destination blob for {source_desc}"
+        )
+
+
+def verify_and_lex_lines(rec: FileRecord, dst_bytes: bytes, source_desc: str) -> int:
+    dst_lines = verify_dst_bytes(rec, dst_bytes, source_desc)
+    if not rec.added_lines:
+        return 0
     code_flags = lex_rust_lines(dst_lines, complete=True)
     assert code_flags is not None
     return sum(1 for lineno, _ in rec.added_lines if code_flags[lineno - 1])
 
 
-def load_stdin_blob(blob_hash: str) -> Optional[bytes]:
+def is_inside_git_repo() -> bool:
+    proc = subprocess.run(
+        ["git", "--no-pager", "rev-parse", "--git-dir"],
+        capture_output=True,
+    )
+    return proc.returncode == 0
+
+
+def load_stdin_blob(
+    blob_hash: str, in_git_repo: bool, cache: Dict[str, Optional[bytes]]
+) -> Optional[bytes]:
+    if not in_git_repo:
+        return None
+    if blob_hash in cache:
+        return cache[blob_hash]
     t_proc = subprocess.run(
         ["git", "--no-pager", "cat-file", "-t", blob_hash],
         capture_output=True,
     )
     if t_proc.returncode != 0 or t_proc.stdout.strip() != b"blob":
+        cache[blob_hash] = None
         return None
     b_proc = subprocess.run(
         ["git", "--no-pager", "cat-file", "blob", blob_hash],
         capture_output=True,
     )
-    if b_proc.returncode != 0:
-        return None
-    return b_proc.stdout
+    result = b_proc.stdout if b_proc.returncode == 0 else None
+    cache[blob_hash] = result
+    return result
 
 
-def count_stdin_record(rec: FileRecord) -> int:
+def count_stdin_record(
+    rec: FileRecord, in_git_repo: bool, blob_cache: Dict[str, Optional[bytes]]
+) -> int:
+    if rec.state != "IN_HUNK":
+        return 0
+
+    if rec.dst_deleted:
+        if (
+            rec.deleted_file_mode != "160000"
+            and rec.index_old is not None
+            and not is_all_zeros(rec.index_old)
+        ):
+            src_blob = load_stdin_blob(rec.index_old, in_git_repo, blob_cache)
+            if src_blob is not None:
+                verify_patch_reconstructs_dst(
+                    rec, src_blob, b"", f"{rec.src_path} (blob {rec.index_old})"
+                )
+        return 0
+
     assert rec.dst_path is not None
+    dst_blob: Optional[bytes] = None
+    if (
+        rec.effective_dst_mode() != "160000"
+        and rec.index_new is not None
+        and not is_all_zeros(rec.index_new)
+    ):
+        dst_blob = load_stdin_blob(rec.index_new, in_git_repo, blob_cache)
+        if dst_blob is None and is_empty_blob_hash(rec.index_new, require_full=True):
+            dst_blob = b""
+
+    if dst_blob is not None:
+        source_desc = f"{rec.dst_path} (blob {rec.index_new})"
+        src_blob: Optional[bytes] = None
+        if rec.src_path == "/dev/null":
+            src_blob = b""
+        elif (
+            rec.effective_dst_mode() != "160000"
+            and rec.index_old is not None
+            and not is_all_zeros(rec.index_old)
+        ):
+            src_blob = load_stdin_blob(rec.index_old, in_git_repo, blob_cache)
+            if src_blob is None and is_empty_blob_hash(rec.index_old, require_full=True):
+                src_blob = b""
+        if src_blob is not None:
+            verify_patch_reconstructs_dst(rec, src_blob, dst_blob, source_desc)
+        dst_lines = verify_dst_bytes(rec, dst_blob, source_desc)
+        if not rec.counted or not rec.added_lines:
+            return 0
+        code_flags = lex_rust_lines(dst_lines, complete=True)
+        assert code_flags is not None
+        return sum(1 for lineno, _ in rec.added_lines if code_flags[lineno - 1])
+
+    if not rec.counted or not rec.added_lines:
+        return 0
+
     max_added = max(lineno for lineno, _ in rec.added_lines)
     if all(n in rec.dst_seen for n in range(1, max_added + 1)):
         end = max_added
         while end + 1 in rec.dst_seen:
             end += 1
         prefix_lines = [rec.dst_seen[n] for n in range(1, end + 1)]
-        code_flags = lex_rust_lines(prefix_lines, complete=(rec.src_path == "/dev/null"))
+        complete = rec.src_path == "/dev/null" or (rec.dst_eof and end == rec.new_after)
+        code_flags = lex_rust_lines(prefix_lines, complete=complete)
         if code_flags is not None:
             return sum(1 for lineno, _ in rec.added_lines if code_flags[lineno - 1])
-
-    if rec.index_new is not None and not is_all_zeros(rec.index_new):
-        blob = load_stdin_blob(rec.index_new)
-        if blob is not None:
-            return verify_and_lex_lines(
-                rec,
-                blob,
-                f"{rec.dst_path} (blob {rec.index_new})",
-            )
 
     missing = next((n for n in range(1, max_added + 1) if n not in rec.dst_seen), None)
     if missing is None:
@@ -1603,15 +1767,23 @@ def main() -> int:
 
     file_counts: Dict[str, int] = {}
     total = 0
+    in_git_repo = is_inside_git_repo() if dst_mode == "stdin" else False
+    blob_cache: Dict[str, Optional[bytes]] = {}
     try:
         for rec in records:
-            if not rec.counted or rec.dst_deleted or rec.dst_path is None or not rec.added_lines:
-                continue
             if dst_mode == "stdin":
-                count = count_stdin_record(rec)
+                count = count_stdin_record(rec, in_git_repo, blob_cache)
             else:
+                if (
+                    not rec.counted
+                    or rec.dst_deleted
+                    or rec.dst_path is None
+                    or rec.state != "IN_HUNK"
+                ):
+                    continue
                 count = count_record_in_full_file(rec, dst_mode, dst_rev, repo_root)
             if count > 0:
+                assert rec.dst_path is not None
                 file_counts[rec.dst_path] = file_counts.get(rec.dst_path, 0) + count
                 total += count
     except RuntimeError as e:
