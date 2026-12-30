@@ -1746,34 +1746,96 @@ def reconstruct_src_from_dst(
     return reconstructed
 
 
-def reconstruct_complete_dst_from_hunks(rec: FileRecord) -> Optional[bytes]:
-    if not rec.hunks or not (rec.dst_eof or rec.src_eof):
+def reconstruct_contiguous_from_hunks(
+    rec: FileRecord,
+) -> Optional[Tuple[List[bytes], List[bytes], bool, List[Tuple[int, int]]]]:
+    if not rec.hunks:
         return None
     src_pos = 0
     dst_pos = 0
+    src_lines: List[bytes] = []
     dst_lines: List[bytes] = []
-    for old_start, old_count, new_start, new_count, ops in rec.hunks:
+    boundaries: List[Tuple[int, int]] = []
+    for idx, (old_start, old_count, new_start, new_count, ops) in enumerate(rec.hunks):
         old_before = old_start - 1 if old_count > 0 else old_start
         new_before = new_start - 1 if new_count > 0 else new_start
         if old_before != src_pos or new_before != dst_pos:
-            return None
+            if idx == 0:
+                return None
+            return (src_lines, dst_lines, False, boundaries)
         for kind, payload in ops:
             if kind == "+":
                 dst_lines.append(payload)
                 dst_pos += 1
             elif kind == " ":
+                src_lines.append(payload)
                 dst_lines.append(payload)
                 src_pos += 1
                 dst_pos += 1
             elif kind == "-":
+                src_lines.append(payload)
                 src_pos += 1
+        if idx + 1 < len(rec.hunks):
+            boundaries.append((src_pos, dst_pos))
     if src_pos != rec.old_after or dst_pos != rec.new_after:
         raise RuntimeError(f"internal hunk accounting mismatch for {rec.dst_path}")
-    if not dst_lines:
-        if rec.dst_eof:
-            raise RuntimeError(f"no-newline EOF marker on empty destination in {rec.dst_path}")
-        return b""
-    return b"\n".join(dst_lines) + (b"" if rec.dst_eof else b"\n")
+    return (src_lines, dst_lines, True, boundaries)
+
+
+def matches_full_blob_oid(
+    lines: List[bytes], expected_oid: Optional[str], repo_obj_format: str
+) -> Optional[str]:
+    full_oid_len = (
+        len(EMPTY_BLOB_SHA256) if repo_obj_format == "sha256" else len(EMPTY_BLOB_SHA1)
+    )
+    if expected_oid is None or len(expected_oid) != full_oid_len:
+        return None
+    if (
+        lines
+        and lines[-1] != b""
+        and git_blob_oid(b"\n".join(lines), repo_obj_format) == expected_oid
+    ):
+        return "no_nl"
+    nl_bytes = (b"\n".join(lines) + b"\n") if lines else b""
+    if git_blob_oid(nl_bytes, repo_obj_format) == expected_oid:
+        return "nl"
+    return None
+
+
+def verify_complete_patch_and_count(
+    rec: FileRecord,
+    complete_dst: bytes,
+    repo_obj_format: Optional[str],
+    is_submodule: bool,
+) -> int:
+    if rec.index_old is not None and rec.index_new is not None:
+        source_desc = f"{rec.dst_path} (complete patch {rec.index_old}..{rec.index_new})"
+    else:
+        source_desc = f"{rec.dst_path} (complete patch)"
+    dst_lines = verify_dst_bytes(rec, complete_dst, source_desc)
+    reconstructed_src = reconstruct_src_from_dst(rec, complete_dst, source_desc)
+    if reconstructed_src == complete_dst:
+        raise RuntimeError(f"patch hunks leave file unchanged for {source_desc}")
+    if repo_obj_format is not None and not is_submodule:
+        actual_dst_oid = git_blob_oid(complete_dst, repo_obj_format)
+        actual_src_oid = git_blob_oid(reconstructed_src, repo_obj_format)
+        if rec.index_new is not None and not is_all_zeros(rec.index_new):
+            if not actual_dst_oid.startswith(rec.index_new):
+                raise RuntimeError(
+                    f"reconstructed destination blob hash {actual_dst_oid} does not match "
+                    f"index destination hash {rec.index_new} for {source_desc}"
+                )
+        if rec.index_old is not None and not is_all_zeros(rec.index_old):
+            if not actual_src_oid.startswith(rec.index_old):
+                raise RuntimeError(
+                    f"reconstructed source blob hash {actual_src_oid} does not match "
+                    f"index source hash {rec.index_old} for {source_desc}"
+                )
+    if not rec.counted or not rec.added_lines:
+        return 0
+    code_flags = lex_rust_lines(dst_lines, complete=True)
+    assert code_flags is not None
+    return sum(1 for lineno, _ in rec.added_lines if code_flags[lineno - 1])
 
 
 def detect_git_repo() -> Optional[str]:
@@ -2108,36 +2170,75 @@ def count_stdin_record(
         assert code_flags is not None
         return sum(1 for lineno, _ in rec.added_lines if code_flags[lineno - 1])
 
-    complete_dst = reconstruct_complete_dst_from_hunks(rec)
-    if complete_dst is not None:
-        if rec.index_old is not None and rec.index_new is not None:
-            source_desc = f"{rec.dst_path} (complete patch {rec.index_old}..{rec.index_new})"
-        else:
-            source_desc = f"{rec.dst_path} (complete patch)"
-        dst_lines = verify_dst_bytes(rec, complete_dst, source_desc)
-        reconstructed_src = reconstruct_src_from_dst(rec, complete_dst, source_desc)
-        if reconstructed_src == complete_dst:
-            raise RuntimeError(f"patch hunks leave file unchanged for {source_desc}")
+    contiguous = reconstruct_contiguous_from_hunks(rec)
+    if contiguous is not None:
+        src_lines, dst_lines, all_contiguous, boundaries = contiguous
         if repo_obj_format is not None and not is_submodule:
-            actual_dst_oid = git_blob_oid(complete_dst, repo_obj_format)
-            actual_src_oid = git_blob_oid(reconstructed_src, repo_obj_format)
-            if rec.index_new is not None and not is_all_zeros(rec.index_new):
-                if not actual_dst_oid.startswith(rec.index_new):
-                    raise RuntimeError(
-                        f"reconstructed destination blob hash {actual_dst_oid} does not match "
-                        f"index destination hash {rec.index_new} for {source_desc}"
+            for s_end, d_end in boundaries:
+                if (
+                    s_end < rec.old_after
+                    and matches_full_blob_oid(
+                        src_lines[:s_end], rec.index_old, repo_obj_format
                     )
-            if rec.index_old is not None and not is_all_zeros(rec.index_old):
-                if not actual_src_oid.startswith(rec.index_old):
+                    is not None
+                ):
                     raise RuntimeError(
-                        f"reconstructed source blob hash {actual_src_oid} does not match "
-                        f"index source hash {rec.index_old} for {source_desc}"
+                        f"hunk extends past established source EOF at line {s_end} "
+                        f"for {rec.dst_path} ({rec.index_old})"
                     )
-        if not rec.counted or not rec.added_lines:
-            return 0
-        code_flags = lex_rust_lines(dst_lines, complete=True)
-        assert code_flags is not None
-        return sum(1 for lineno, _ in rec.added_lines if code_flags[lineno - 1])
+                if (
+                    d_end < rec.new_after
+                    and matches_full_blob_oid(
+                        dst_lines[:d_end], rec.index_new, repo_obj_format
+                    )
+                    is not None
+                ):
+                    raise RuntimeError(
+                        f"hunk extends past established destination EOF at line {d_end} "
+                        f"for {rec.dst_path} ({rec.index_new})"
+                    )
+
+        if all_contiguous:
+            if rec.dst_eof or rec.src_eof:
+                if not dst_lines:
+                    if rec.dst_eof:
+                        raise RuntimeError(
+                            f"no-newline EOF marker on empty destination in {rec.dst_path}"
+                        )
+                    complete_dst = b""
+                else:
+                    complete_dst = b"\n".join(dst_lines) + (
+                        b"" if rec.dst_eof else b"\n"
+                    )
+                return verify_complete_patch_and_count(
+                    rec, complete_dst, repo_obj_format, is_submodule
+                )
+
+            if src_lines == dst_lines:
+                raise RuntimeError(
+                    f"patch hunks leave file unchanged for {rec.dst_path}"
+                )
+
+            if repo_obj_format is not None and not is_submodule:
+                src_match = matches_full_blob_oid(
+                    src_lines, rec.index_old, repo_obj_format
+                )
+                dst_match = matches_full_blob_oid(
+                    dst_lines, rec.index_new, repo_obj_format
+                )
+                if src_match == "no_nl":
+                    raise RuntimeError(
+                        f"missing source no-newline EOF marker for {rec.dst_path} ({rec.index_old})"
+                    )
+                if dst_match == "no_nl":
+                    raise RuntimeError(
+                        f"missing destination no-newline EOF marker for {rec.dst_path} ({rec.index_new})"
+                    )
+                if src_match == "nl" or dst_match == "nl":
+                    cand_dst_nl = (b"\n".join(dst_lines) + b"\n") if dst_lines else b""
+                    return verify_complete_patch_and_count(
+                        rec, cand_dst_nl, repo_obj_format, is_submodule
+                    )
 
     if not rec.counted or not rec.added_lines:
         return 0
