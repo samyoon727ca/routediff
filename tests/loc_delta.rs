@@ -4983,7 +4983,7 @@ fn stdin_verifies_newline_terminated_modifications_with_neither_blob_stored() {
         gen_repo.git(&["commit", "-m", "seed newline-terminated base"]);
         gen_repo.write_file("src/mod400.rs", &dst_with_nl);
 
-        let genuine_diff = gen_repo.git(&[
+        let full_diff = gen_repo.git(&[
             "-c",
             "diff.noprefix=false",
             "diff",
@@ -4996,11 +4996,41 @@ fn stdin_verifies_newline_terminated_modifications_with_neither_blob_stored() {
             "--",
             "src/mod400.rs",
         ]);
-        let genuine_str = String::from_utf8_lossy(&genuine_diff.stdout).into_owned();
-        assert!(
-            !genuine_str.contains("\\ No newline at end of file"),
-            "{fmt_label}: newline-terminated diff must not contain no-newline markers"
-        );
+        let full_str = String::from_utf8_lossy(&full_diff.stdout).into_owned();
+        let abbrev_diff = gen_repo.git(&[
+            "-c",
+            "diff.noprefix=false",
+            "diff",
+            "--no-color",
+            "--unified=3",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "HEAD",
+            "--",
+            "src/mod400.rs",
+        ]);
+        let abbrev_str = String::from_utf8_lossy(&abbrev_diff.stdout).into_owned();
+        let abbrev5_diff = gen_repo.git(&[
+            "-c",
+            "diff.noprefix=false",
+            "-c",
+            "core.abbrev=5",
+            "diff",
+            "--no-color",
+            "--unified=3",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "HEAD",
+            "--",
+            "src/mod400.rs",
+        ]);
+        let abbrev5_str = String::from_utf8_lossy(&abbrev5_diff.stdout).into_owned();
+        for patch in [&full_str, &abbrev_str, &abbrev5_str] {
+            assert!(
+                !patch.contains("\\ No newline at end of file"),
+                "{fmt_label}: newline-terminated diff must not contain no-newline markers"
+            );
+        }
 
         let src_oid = hash_git_blob_unstored(&target_repo, src_with_nl.as_bytes());
         let dst_oid = hash_git_blob_unstored(&target_repo, dst_with_nl.as_bytes());
@@ -5012,6 +5042,14 @@ fn stdin_verifies_newline_terminated_modifications_with_neither_blob_stored() {
             assert_eq!(src_oid, exp_src);
             assert_eq!(dst_oid, exp_dst);
             assert_eq!(short_dst_oid, exp_short_dst);
+            assert!(
+                abbrev_str.contains("index 2536bf0..5e92375 100644\n"),
+                "expected 7-char abbreviated index header, got:\n{abbrev_str}"
+            );
+            assert!(
+                abbrev5_str.contains("index 2536b..5e923 100644\n"),
+                "expected 5-char abbreviated index header, got:\n{abbrev5_str}"
+            );
         } else {
             assert_eq!(src_oid.len(), 64);
             assert_eq!(dst_oid.len(), 64);
@@ -5021,303 +5059,453 @@ fn stdin_verifies_newline_terminated_modifications_with_neither_blob_stored() {
         assert_blob_absent(&target_repo, &dst_oid, fmt_label);
         assert_blob_absent(&target_repo, &short_dst_oid, fmt_label);
 
-        let idx_line = genuine_str
-            .lines()
-            .find(|l| l.starts_with("index "))
-            .expect("full index line");
-
-        // 1a. Genuine 400-line patch fails the cap (exit 1, 400 lines) inside repo & standalone.
-        let genuine_in = run_script_stdin_in(Some(target_repo.path()), &["--stdin"], &genuine_str);
-        assert_eq!(
-            genuine_in.status.code(),
-            Some(1),
-            "{fmt_label}: genuine newline-terminated 400-line patch must exit 1; stdout={}, stderr={}",
-            String::from_utf8_lossy(&genuine_in.stdout),
-            String::from_utf8_lossy(&genuine_in.stderr)
-        );
-        assert!(
-            String::from_utf8_lossy(&genuine_in.stderr).contains("400 non-test src/ lines added"),
-            "stderr={}",
-            String::from_utf8_lossy(&genuine_in.stderr)
-        );
-
-        let genuine_standalone = run_script_stdin(&["--stdin"], &genuine_str);
-        assert_eq!(
-            genuine_standalone.status.code(),
-            Some(1),
-            "{fmt_label}: standalone newline-terminated 400-line patch must exit 1; stdout={}, stderr={}",
-            String::from_utf8_lossy(&genuine_standalone.stdout),
-            String::from_utf8_lossy(&genuine_standalone.stderr)
-        );
-        assert!(
-            String::from_utf8_lossy(&genuine_standalone.stderr)
-                .contains("400 non-test src/ lines added"),
-            "stderr={}",
-            String::from_utf8_lossy(&genuine_standalone.stderr)
-        );
-
-        // 1b. Shortened 1-constant hunk retaining original full index header must exit 2 inside
-        //     target_repo while preserving standalone behavior outside any repo.
-        let shortened = format!(
-            concat!(
-                "diff --git a/src/mod400.rs b/src/mod400.rs\n",
-                "{idx_line}\n",
-                "--- a/src/mod400.rs\n",
-                "+++ b/src/mod400.rs\n",
-                "@@ -1,2 +1,3 @@\n",
-                " // header\n",
-                "+pub const C0: usize = 0;\n",
-                " pub fn kept() {{}}\n",
-            ),
-            idx_line = idx_line,
-        );
-        let short_in = run_script_stdin_in(Some(target_repo.path()), &["--stdin"], &shortened);
-        assert_eq!(
-            short_in.status.code(),
-            Some(2),
-            "{fmt_label}: shortened newline-terminated patch must exit 2 inside repo; stdout={}, stderr={}",
-            String::from_utf8_lossy(&short_in.stdout),
-            String::from_utf8_lossy(&short_in.stderr)
-        );
-        let short_standalone = run_script_stdin(&["--stdin"], &shortened);
-        assert_eq!(
-            short_standalone.status.code(),
-            Some(0),
-            "{fmt_label}: standalone shortened patch outside repo must pass; stderr={}",
-            String::from_utf8_lossy(&short_standalone.stderr)
-        );
-        assert!(
-            String::from_utf8_lossy(&short_standalone.stdout)
-                .contains("1 non-test src/ lines added"),
-            "stdout={}",
-            String::from_utf8_lossy(&short_standalone.stdout)
-        );
-
-        // 1c. Reviewer's block-comment alteration probe: replacing the first and last additions
-        //     with `/*` and `*/` while retaining the original index header must exit 2 inside repo.
-        let altered_comment = genuine_str
-            .replacen("+pub const C0: usize = 0;\n", "+/*\n", 1)
-            .replacen("+pub const C399: usize = 399;\n", "+*/\n", 1);
-        assert_ne!(altered_comment, genuine_str);
-        let altered_in =
-            run_script_stdin_in(Some(target_repo.path()), &["--stdin"], &altered_comment);
-        assert_eq!(
-            altered_in.status.code(),
-            Some(2),
-            "{fmt_label}: block-comment-altered additions retaining index hashes must exit 2; stdout={}, stderr={}",
-            String::from_utf8_lossy(&altered_in.stdout),
-            String::from_utf8_lossy(&altered_in.stderr)
-        );
-        let altered_standalone = run_script_stdin(&["--stdin"], &altered_comment);
-        assert_eq!(
-            altered_standalone.status.code(),
-            Some(0),
-            "{fmt_label}: standalone altered patch outside repo preserves non-hash fallback; stderr={}",
-            String::from_utf8_lossy(&altered_standalone.stderr)
-        );
-        assert!(
-            String::from_utf8_lossy(&altered_standalone.stdout)
-                .contains("0 non-test src/ lines added"),
-            "stdout={}",
-            String::from_utf8_lossy(&altered_standalone.stdout)
-        );
-
-        // 1d. Recomputing index_new to match an altered `/*` destination while retaining the
-        //     original index_old establishes the destination boundary and rejects mismatched source.
         let tampered_dst_body = dst_with_nl.replacen("// header\n", "/*\n", 1);
         let tampered_dst_oid = hash_git_blob_unstored(&target_repo, tampered_dst_body.as_bytes());
         assert_blob_absent(&target_repo, &tampered_dst_oid, fmt_label);
-        let dst_boundary_forged_src = genuine_str
-            .replacen(&dst_oid, &tampered_dst_oid, 1)
-            .replacen(" // header\n", " /*\n", 1);
-        let dst_boundary_out = run_script_stdin_in(
-            Some(target_repo.path()),
-            &["--stdin"],
-            &dst_boundary_forged_src,
-        );
-        assert_eq!(
-            dst_boundary_out.status.code(),
-            Some(2),
-            "{fmt_label}: matching forged dst OID with mismatched src OID must exit 2; stdout={}, stderr={}",
-            String::from_utf8_lossy(&dst_boundary_out.stdout),
-            String::from_utf8_lossy(&dst_boundary_out.stderr)
-        );
 
-        // 1e. Forged deletion-only patch retaining original full index hashes must exit 2 even
-        //     though it has zero added lines.
-        let forged_del_only = format!(
-            concat!(
-                "diff --git a/src/mod400.rs b/src/mod400.rs\n",
-                "{idx_line}\n",
-                "--- a/src/mod400.rs\n",
-                "+++ b/src/mod400.rs\n",
-                "@@ -1,2 +1,1 @@\n",
-                "-// header\n",
-                " pub fn kept() {{}}\n",
-            ),
-            idx_line = idx_line,
-        );
-        let del_only_out =
-            run_script_stdin_in(Some(target_repo.path()), &["--stdin"], &forged_del_only);
-        assert_eq!(
-            del_only_out.status.code(),
-            Some(2),
-            "{fmt_label}: forged deletion-only newline-terminated patch must exit 2; stdout={}, stderr={}",
-            String::from_utf8_lossy(&del_only_out.stdout),
-            String::from_utf8_lossy(&del_only_out.stderr)
-        );
+        let full_idx_line = full_str
+            .lines()
+            .find(|l| l.starts_with("index "))
+            .expect("full index line");
+        let abbrev_idx_line = abbrev_str
+            .lines()
+            .find(|l| l.starts_with("index "))
+            .expect("abbreviated index line");
+        let abbrev5_idx_line = abbrev5_str
+            .lines()
+            .find(|l| l.starts_with("index "))
+            .expect("5-char abbreviated index line");
 
-        // 1f. Appending a fake deletion-only second hunk (either after a gap or immediately
-        //     adjacent) cannot bypass the established source EOF boundary.
-        let gap_bypass = format!("{shortened}@@ -4,1 +4,0 @@\n-pub fn ghost() {{}}\n");
-        let gap_bypass_out =
-            run_script_stdin_in(Some(target_repo.path()), &["--stdin"], &gap_bypass);
-        assert_eq!(
-            gap_bypass_out.status.code(),
-            Some(2),
-            "{fmt_label}: trailing gapped deletion hunk past established source EOF must exit 2; stdout={}, stderr={}",
-            String::from_utf8_lossy(&gap_bypass_out.stdout),
-            String::from_utf8_lossy(&gap_bypass_out.stderr)
-        );
+        for (mode_label, genuine_str, idx_line) in [
+            ("full-index", full_str.as_str(), full_idx_line),
+            ("abbreviated-index", abbrev_str.as_str(), abbrev_idx_line),
+            ("abbrev5-index", abbrev5_str.as_str(), abbrev5_idx_line),
+        ] {
+            let idx_pair = idx_line
+                .strip_prefix("index ")
+                .expect("index prefix")
+                .split_whitespace()
+                .next()
+                .expect("index hash pair");
+            let (idx_old_tok, idx_new_tok) = idx_pair.split_once("..").expect("old..new");
+            assert!(src_oid.starts_with(idx_old_tok));
+            assert!(dst_oid.starts_with(idx_new_tok));
+            let tampered_dst_tok = &tampered_dst_oid[..idx_new_tok.len()];
 
-        let adj_bypass = format!("{shortened}@@ -3,1 +3,0 @@\n-pub fn ghost() {{}}\n");
-        let adj_bypass_out =
-            run_script_stdin_in(Some(target_repo.path()), &["--stdin"], &adj_bypass);
-        assert_eq!(
-            adj_bypass_out.status.code(),
-            Some(2),
-            "{fmt_label}: trailing adjacent deletion hunk past established source EOF must exit 2; stdout={}, stderr={}",
-            String::from_utf8_lossy(&adj_bypass_out.stdout),
-            String::from_utf8_lossy(&adj_bypass_out.stderr)
-        );
+            // 1a. Genuine 400-line patch fails the cap (exit 1, 400 lines) inside repo & standalone.
+            let genuine_in =
+                run_script_stdin_in(Some(target_repo.path()), &["--stdin"], genuine_str);
+            assert_eq!(
+                genuine_in.status.code(),
+                Some(1),
+                "{fmt_label} {mode_label}: genuine newline-terminated 400-line patch must exit 1; stdout={}, stderr={}",
+                String::from_utf8_lossy(&genuine_in.stdout),
+                String::from_utf8_lossy(&genuine_in.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&genuine_in.stderr)
+                    .contains("400 non-test src/ lines added"),
+                "stderr={}",
+                String::from_utf8_lossy(&genuine_in.stderr)
+            );
+
+            let genuine_standalone = run_script_stdin(&["--stdin"], genuine_str);
+            assert_eq!(
+                genuine_standalone.status.code(),
+                Some(1),
+                "{fmt_label} {mode_label}: standalone newline-terminated 400-line patch must exit 1; stdout={}, stderr={}",
+                String::from_utf8_lossy(&genuine_standalone.stdout),
+                String::from_utf8_lossy(&genuine_standalone.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&genuine_standalone.stderr)
+                    .contains("400 non-test src/ lines added"),
+                "stderr={}",
+                String::from_utf8_lossy(&genuine_standalone.stderr)
+            );
+
+            // 1b. Shortened 1-constant hunk retaining original index header must exit 2 inside
+            //     target_repo while preserving standalone behavior outside any repo.
+            let shortened = format!(
+                concat!(
+                    "diff --git a/src/mod400.rs b/src/mod400.rs\n",
+                    "{idx_line}\n",
+                    "--- a/src/mod400.rs\n",
+                    "+++ b/src/mod400.rs\n",
+                    "@@ -1,2 +1,3 @@\n",
+                    " // header\n",
+                    "+pub const C0: usize = 0;\n",
+                    " pub fn kept() {{}}\n",
+                ),
+                idx_line = idx_line,
+            );
+            let short_in = run_script_stdin_in(Some(target_repo.path()), &["--stdin"], &shortened);
+            assert_eq!(
+                short_in.status.code(),
+                Some(2),
+                "{fmt_label} {mode_label}: shortened newline-terminated patch must exit 2 inside repo; stdout={}, stderr={}",
+                String::from_utf8_lossy(&short_in.stdout),
+                String::from_utf8_lossy(&short_in.stderr)
+            );
+            let short_standalone = run_script_stdin(&["--stdin"], &shortened);
+            assert_eq!(
+                short_standalone.status.code(),
+                Some(0),
+                "{fmt_label} {mode_label}: standalone shortened patch outside repo must pass; stderr={}",
+                String::from_utf8_lossy(&short_standalone.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&short_standalone.stdout)
+                    .contains("1 non-test src/ lines added"),
+                "stdout={}",
+                String::from_utf8_lossy(&short_standalone.stdout)
+            );
+
+            // 1c. Reviewer's block-comment alteration probe: replacing the first and last additions
+            //     with `/*` and `*/` while retaining the original index header must exit 2 inside
+            //     target_repo for both full and abbreviated index headers.
+            let altered_comment = genuine_str
+                .replacen("+pub const C0: usize = 0;\n", "+/*\n", 1)
+                .replacen("+pub const C399: usize = 399;\n", "+*/\n", 1);
+            assert_ne!(altered_comment, genuine_str);
+            let altered_in =
+                run_script_stdin_in(Some(target_repo.path()), &["--stdin"], &altered_comment);
+            assert_eq!(
+                altered_in.status.code(),
+                Some(2),
+                "{fmt_label} {mode_label}: block-comment-altered additions retaining index hashes must exit 2; stdout={}, stderr={}",
+                String::from_utf8_lossy(&altered_in.stdout),
+                String::from_utf8_lossy(&altered_in.stderr)
+            );
+            let altered_standalone = run_script_stdin(&["--stdin"], &altered_comment);
+            assert_eq!(
+                altered_standalone.status.code(),
+                Some(0),
+                "{fmt_label} {mode_label}: standalone altered patch outside repo preserves non-hash fallback; stderr={}",
+                String::from_utf8_lossy(&altered_standalone.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&altered_standalone.stdout)
+                    .contains("0 non-test src/ lines added"),
+                "stdout={}",
+                String::from_utf8_lossy(&altered_standalone.stdout)
+            );
+
+            // 1d. Recomputing index_new to match an altered `/*` destination while retaining the
+            //     original index_old establishes the destination boundary and rejects mismatched source.
+            let dst_boundary_forged_src = genuine_str
+                .replacen(idx_new_tok, tampered_dst_tok, 1)
+                .replacen(" // header\n", " /*\n", 1);
+            let dst_boundary_out = run_script_stdin_in(
+                Some(target_repo.path()),
+                &["--stdin"],
+                &dst_boundary_forged_src,
+            );
+            assert_eq!(
+                dst_boundary_out.status.code(),
+                Some(2),
+                "{fmt_label} {mode_label}: matching forged dst OID with mismatched src OID must exit 2; stdout={}, stderr={}",
+                String::from_utf8_lossy(&dst_boundary_out.stdout),
+                String::from_utf8_lossy(&dst_boundary_out.stderr)
+            );
+
+            // 1e. Forged deletion-only patch retaining original index hashes must exit 2 even
+            //     though it has zero added lines.
+            let forged_del_only = format!(
+                concat!(
+                    "diff --git a/src/mod400.rs b/src/mod400.rs\n",
+                    "{idx_line}\n",
+                    "--- a/src/mod400.rs\n",
+                    "+++ b/src/mod400.rs\n",
+                    "@@ -1,2 +1,1 @@\n",
+                    "-// header\n",
+                    " pub fn kept() {{}}\n",
+                ),
+                idx_line = idx_line,
+            );
+            let del_only_out =
+                run_script_stdin_in(Some(target_repo.path()), &["--stdin"], &forged_del_only);
+            assert_eq!(
+                del_only_out.status.code(),
+                Some(2),
+                "{fmt_label} {mode_label}: forged deletion-only newline-terminated patch must exit 2; stdout={}, stderr={}",
+                String::from_utf8_lossy(&del_only_out.stdout),
+                String::from_utf8_lossy(&del_only_out.stderr)
+            );
+
+            // 1f. Appending a fake trailing deletion or addition past an established source or
+            //     destination EOF — whether in a separate (gapped or adjacent) hunk or folded
+            //     directly into the preceding contiguous hunk — must exit 2.
+            let gap_bypass = format!("{shortened}@@ -4,1 +4,0 @@\n-pub fn ghost() {{}}\n");
+            let gap_bypass_out =
+                run_script_stdin_in(Some(target_repo.path()), &["--stdin"], &gap_bypass);
+            assert_eq!(
+                gap_bypass_out.status.code(),
+                Some(2),
+                "{fmt_label} {mode_label}: trailing gapped deletion hunk past established source EOF must exit 2; stdout={}, stderr={}",
+                String::from_utf8_lossy(&gap_bypass_out.stdout),
+                String::from_utf8_lossy(&gap_bypass_out.stderr)
+            );
+
+            let adj_bypass = format!("{shortened}@@ -3,1 +3,0 @@\n-pub fn ghost() {{}}\n");
+            let adj_bypass_out =
+                run_script_stdin_in(Some(target_repo.path()), &["--stdin"], &adj_bypass);
+            assert_eq!(
+                adj_bypass_out.status.code(),
+                Some(2),
+                "{fmt_label} {mode_label}: trailing adjacent deletion hunk past established source EOF must exit 2; stdout={}, stderr={}",
+                String::from_utf8_lossy(&adj_bypass_out.stdout),
+                String::from_utf8_lossy(&adj_bypass_out.stderr)
+            );
+
+            let altered_adj_del =
+                format!("{altered_comment}@@ -3,1 +402,0 @@\n-pub fn ghost() {{}}\n");
+            let altered_adj_del_out =
+                run_script_stdin_in(Some(target_repo.path()), &["--stdin"], &altered_adj_del);
+            assert_eq!(
+                altered_adj_del_out.status.code(),
+                Some(2),
+                "{fmt_label} {mode_label}: altered patch with separate adjacent deletion past source EOF must exit 2; stdout={}, stderr={}",
+                String::from_utf8_lossy(&altered_adj_del_out.stdout),
+                String::from_utf8_lossy(&altered_adj_del_out.stderr)
+            );
+
+            // Reviewer's exact merged-hunk probe: comment-altered 400-constant hunk expanded to
+            // `@@ -1,3 +1,402 @@` with `-pub fn ghost() {}` folded after the final context line.
+            let altered_merged_del = format!(
+                "{}-pub fn ghost() {{}}\n",
+                altered_comment.replacen("@@ -1,2 +1,402 @@", "@@ -1,3 +1,402 @@", 1)
+            );
+            assert!(
+                altered_merged_del.contains("@@ -1,3 +1,402 @@"),
+                "expected merged hunk header"
+            );
+            let altered_merged_del_out =
+                run_script_stdin_in(Some(target_repo.path()), &["--stdin"], &altered_merged_del);
+            assert_eq!(
+                altered_merged_del_out.status.code(),
+                Some(2),
+                "{fmt_label} {mode_label}: altered patch with merged trailing deletion past source EOF must exit 2; stdout={}, stderr={}",
+                String::from_utf8_lossy(&altered_merged_del_out.stdout),
+                String::from_utf8_lossy(&altered_merged_del_out.stderr)
+            );
+
+            let shortened_merged_del = format!(
+                "{}-pub fn ghost() {{}}\n",
+                shortened.replacen("@@ -1,2 +1,3 @@", "@@ -1,3 +1,3 @@", 1)
+            );
+            let shortened_merged_del_out = run_script_stdin_in(
+                Some(target_repo.path()),
+                &["--stdin"],
+                &shortened_merged_del,
+            );
+            assert_eq!(
+                shortened_merged_del_out.status.code(),
+                Some(2),
+                "{fmt_label} {mode_label}: shortened patch with merged trailing deletion past source EOF must exit 2; stdout={}, stderr={}",
+                String::from_utf8_lossy(&shortened_merged_del_out.stdout),
+                String::from_utf8_lossy(&shortened_merged_del_out.stderr)
+            );
+
+            let altered_merged_ctx = format!(
+                "{} pub fn ghost() {{}}\n",
+                altered_comment.replacen("@@ -1,2 +1,402 @@", "@@ -1,3 +1,403 @@", 1)
+            );
+            let altered_merged_ctx_out =
+                run_script_stdin_in(Some(target_repo.path()), &["--stdin"], &altered_merged_ctx);
+            assert_eq!(
+                altered_merged_ctx_out.status.code(),
+                Some(2),
+                "{fmt_label} {mode_label}: altered patch with merged trailing context past source EOF must exit 2; stdout={}, stderr={}",
+                String::from_utf8_lossy(&altered_merged_ctx_out.stdout),
+                String::from_utf8_lossy(&altered_merged_ctx_out.stderr)
+            );
+
+            // Symmetric destination-EOF boundary probes (merged and separate trailing additions).
+            let dst_merged_add = format!(
+                "{}+pub fn ghost() {{}}\n",
+                dst_boundary_forged_src.replacen("@@ -1,2 +1,402 @@", "@@ -1,2 +1,403 @@", 1)
+            );
+            let dst_merged_add_out =
+                run_script_stdin_in(Some(target_repo.path()), &["--stdin"], &dst_merged_add);
+            assert_eq!(
+                dst_merged_add_out.status.code(),
+                Some(2),
+                "{fmt_label} {mode_label}: forged-src patch with merged trailing addition past destination EOF must exit 2; stdout={}, stderr={}",
+                String::from_utf8_lossy(&dst_merged_add_out.stdout),
+                String::from_utf8_lossy(&dst_merged_add_out.stderr)
+            );
+
+            let dst_adj_add =
+                format!("{dst_boundary_forged_src}@@ -2,0 +403,1 @@\n+pub fn ghost() {{}}\n");
+            let dst_adj_add_out =
+                run_script_stdin_in(Some(target_repo.path()), &["--stdin"], &dst_adj_add);
+            assert_eq!(
+                dst_adj_add_out.status.code(),
+                Some(2),
+                "{fmt_label} {mode_label}: forged-src patch with separate adjacent addition past destination EOF must exit 2; stdout={}, stderr={}",
+                String::from_utf8_lossy(&dst_adj_add_out.stdout),
+                String::from_utf8_lossy(&dst_adj_add_out.stderr)
+            );
+
+            let dst_gap_add =
+                format!("{dst_boundary_forged_src}@@ -4,0 +405,1 @@\n+pub fn ghost() {{}}\n");
+            let dst_gap_add_out =
+                run_script_stdin_in(Some(target_repo.path()), &["--stdin"], &dst_gap_add);
+            assert_eq!(
+                dst_gap_add_out.status.code(),
+                Some(2),
+                "{fmt_label} {mode_label}: forged-src patch with separate gapped addition past destination EOF must exit 2; stdout={}, stderr={}",
+                String::from_utf8_lossy(&dst_gap_add_out.stdout),
+                String::from_utf8_lossy(&dst_gap_add_out.stderr)
+            );
+        }
 
         // 1g. Stripping `\ No newline at end of file` markers from unstored no-newline
-        //     modifications (both-no-nl, src-only-no-nl, dst-only-no-nl, and stripped+shortened)
-        //     must exit 2 inside target_repo.
+        //     modifications (both-no-nl, src-only-no-nl, dst-only-no-nl, stripped+shortened, and
+        //     stripped+merged-deletion) must exit 2 inside target_repo for both full and
+        //     abbreviated index headers.
         gen_repo.write_file("src/nonl_both.rs", src_no_nl);
         gen_repo.git(&["add", "src/nonl_both.rs"]);
         gen_repo.git(&["commit", "-m", "seed no-nl base"]);
         gen_repo.write_file("src/nonl_both.rs", &dst_no_nl);
-        let both_nonl_diff = String::from_utf8_lossy(
-            &gen_repo
-                .git(&[
-                    "-c",
-                    "diff.noprefix=false",
-                    "diff",
-                    "--no-color",
-                    "--full-index",
-                    "--unified=3",
-                    "--src-prefix=a/",
-                    "--dst-prefix=b/",
-                    "HEAD",
-                    "--",
-                    "src/nonl_both.rs",
-                ])
-                .stdout,
-        )
-        .into_owned();
-        let both_stripped = both_nonl_diff.replace("\\ No newline at end of file\n", "");
-        assert_ne!(both_stripped, both_nonl_diff);
-        let both_stripped_out =
-            run_script_stdin_in(Some(target_repo.path()), &["--stdin"], &both_stripped);
-        assert_eq!(
-            both_stripped_out.status.code(),
-            Some(2),
-            "{fmt_label}: stripped context no-newline marker must exit 2; stdout={}, stderr={}",
-            String::from_utf8_lossy(&both_stripped_out.stdout),
-            String::from_utf8_lossy(&both_stripped_out.stderr)
-        );
+        for (idx_mode, extra_args) in [
+            ("full-index", vec!["--full-index"]),
+            ("abbreviated-index", vec![]),
+        ] {
+            let mut diff_args = vec!["-c", "diff.noprefix=false", "diff", "--no-color"];
+            diff_args.extend(extra_args.iter().copied());
+            diff_args.extend([
+                "--unified=3",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                "HEAD",
+                "--",
+                "src/nonl_both.rs",
+            ]);
+            let both_nonl_diff =
+                String::from_utf8_lossy(&gen_repo.git(&diff_args).stdout).into_owned();
+            let both_stripped = both_nonl_diff.replace("\\ No newline at end of file\n", "");
+            assert_ne!(both_stripped, both_nonl_diff);
+            let both_stripped_out =
+                run_script_stdin_in(Some(target_repo.path()), &["--stdin"], &both_stripped);
+            assert_eq!(
+                both_stripped_out.status.code(),
+                Some(2),
+                "{fmt_label} {idx_mode}: stripped context no-newline marker must exit 2; stdout={}, stderr={}",
+                String::from_utf8_lossy(&both_stripped_out.stdout),
+                String::from_utf8_lossy(&both_stripped_out.stderr)
+            );
 
-        let both_idx = both_nonl_diff
-            .lines()
-            .find(|l| l.starts_with("index "))
-            .expect("both no-nl index line");
-        let both_stripped_short = format!(
-            concat!(
-                "diff --git a/src/nonl_both.rs b/src/nonl_both.rs\n",
-                "{both_idx}\n",
-                "--- a/src/nonl_both.rs\n",
-                "+++ b/src/nonl_both.rs\n",
-                "@@ -1,2 +1,3 @@\n",
-                " // header\n",
-                "+pub const C0: usize = 0;\n",
-                " pub fn kept() {{}}\n",
-            ),
-            both_idx = both_idx,
-        );
-        let both_ss_out =
-            run_script_stdin_in(Some(target_repo.path()), &["--stdin"], &both_stripped_short);
-        assert_eq!(
-            both_ss_out.status.code(),
-            Some(2),
-            "{fmt_label}: stripped no-newline marker + shortened hunk must exit 2; stdout={}, stderr={}",
-            String::from_utf8_lossy(&both_ss_out.stdout),
-            String::from_utf8_lossy(&both_ss_out.stderr)
-        );
+            let both_stripped_merged_del = format!(
+                "{}-pub fn ghost() {{}}\n",
+                both_stripped
+                    .replacen("@@ -1,2 +1,402 @@", "@@ -1,3 +1,402 @@", 1)
+                    .replacen("+pub const C0: usize = 0;\n", "+/*\n", 1)
+                    .replacen("+pub const C399: usize = 399;\n", "+*/\n", 1)
+            );
+            let both_smd_out = run_script_stdin_in(
+                Some(target_repo.path()),
+                &["--stdin"],
+                &both_stripped_merged_del,
+            );
+            assert_eq!(
+                both_smd_out.status.code(),
+                Some(2),
+                "{fmt_label} {idx_mode}: stripped no-newline + altered + merged trailing deletion must exit 2; stdout={}, stderr={}",
+                String::from_utf8_lossy(&both_smd_out.stdout),
+                String::from_utf8_lossy(&both_smd_out.stderr)
+            );
+
+            let both_idx = both_nonl_diff
+                .lines()
+                .find(|l| l.starts_with("index "))
+                .expect("both no-nl index line");
+            let both_stripped_short = format!(
+                concat!(
+                    "diff --git a/src/nonl_both.rs b/src/nonl_both.rs\n",
+                    "{both_idx}\n",
+                    "--- a/src/nonl_both.rs\n",
+                    "+++ b/src/nonl_both.rs\n",
+                    "@@ -1,2 +1,3 @@\n",
+                    " // header\n",
+                    "+pub const C0: usize = 0;\n",
+                    " pub fn kept() {{}}\n",
+                ),
+                both_idx = both_idx,
+            );
+            let both_ss_out =
+                run_script_stdin_in(Some(target_repo.path()), &["--stdin"], &both_stripped_short);
+            assert_eq!(
+                both_ss_out.status.code(),
+                Some(2),
+                "{fmt_label} {idx_mode}: stripped no-newline marker + shortened hunk must exit 2; stdout={}, stderr={}",
+                String::from_utf8_lossy(&both_ss_out.stdout),
+                String::from_utf8_lossy(&both_ss_out.stderr)
+            );
+        }
 
         // Source-only no-newline (destination adds trailing newline) with marker stripped.
         gen_repo.write_file("src/nonl_both.rs", &dst_with_nl);
-        let src_nonl_diff = String::from_utf8_lossy(
-            &gen_repo
-                .git(&[
-                    "-c",
-                    "diff.noprefix=false",
-                    "diff",
-                    "--no-color",
-                    "--full-index",
-                    "--unified=3",
-                    "--src-prefix=a/",
-                    "--dst-prefix=b/",
-                    "HEAD",
-                    "--",
-                    "src/nonl_both.rs",
-                ])
-                .stdout,
-        )
-        .into_owned();
-        let src_stripped = src_nonl_diff.replace("\\ No newline at end of file\n", "");
-        assert_ne!(src_stripped, src_nonl_diff);
-        let src_stripped_out =
-            run_script_stdin_in(Some(target_repo.path()), &["--stdin"], &src_stripped);
-        assert_eq!(
-            src_stripped_out.status.code(),
-            Some(2),
-            "{fmt_label}: stripped source no-newline marker must exit 2; stdout={}, stderr={}",
-            String::from_utf8_lossy(&src_stripped_out.stdout),
-            String::from_utf8_lossy(&src_stripped_out.stderr)
-        );
+        for (idx_mode, extra_args) in [
+            ("full-index", vec!["--full-index"]),
+            ("abbreviated-index", vec![]),
+        ] {
+            let mut diff_args = vec!["-c", "diff.noprefix=false", "diff", "--no-color"];
+            diff_args.extend(extra_args.iter().copied());
+            diff_args.extend([
+                "--unified=3",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                "HEAD",
+                "--",
+                "src/nonl_both.rs",
+            ]);
+            let src_nonl_diff =
+                String::from_utf8_lossy(&gen_repo.git(&diff_args).stdout).into_owned();
+            let src_stripped = src_nonl_diff.replace("\\ No newline at end of file\n", "");
+            assert_ne!(src_stripped, src_nonl_diff);
+            let src_stripped_out =
+                run_script_stdin_in(Some(target_repo.path()), &["--stdin"], &src_stripped);
+            assert_eq!(
+                src_stripped_out.status.code(),
+                Some(2),
+                "{fmt_label} {idx_mode}: stripped source no-newline marker must exit 2; stdout={}, stderr={}",
+                String::from_utf8_lossy(&src_stripped_out.stdout),
+                String::from_utf8_lossy(&src_stripped_out.stderr)
+            );
+        }
 
         // Destination-only no-newline (source ends with newline) with marker stripped.
         gen_repo.write_file("src/mod400.rs", &dst_no_nl);
-        let dst_nonl_diff = String::from_utf8_lossy(
-            &gen_repo
-                .git(&[
-                    "-c",
-                    "diff.noprefix=false",
-                    "diff",
-                    "--no-color",
-                    "--full-index",
-                    "--unified=3",
-                    "--src-prefix=a/",
-                    "--dst-prefix=b/",
-                    "HEAD",
-                    "--",
-                    "src/mod400.rs",
-                ])
-                .stdout,
-        )
-        .into_owned();
-        let dst_stripped = dst_nonl_diff.replace("\\ No newline at end of file\n", "");
-        assert_ne!(dst_stripped, dst_nonl_diff);
-        let dst_stripped_out =
-            run_script_stdin_in(Some(target_repo.path()), &["--stdin"], &dst_stripped);
-        assert_eq!(
-            dst_stripped_out.status.code(),
-            Some(2),
-            "{fmt_label}: stripped destination no-newline marker must exit 2; stdout={}, stderr={}",
-            String::from_utf8_lossy(&dst_stripped_out.stdout),
-            String::from_utf8_lossy(&dst_stripped_out.stderr)
-        );
+        for (idx_mode, extra_args) in [
+            ("full-index", vec!["--full-index"]),
+            ("abbreviated-index", vec![]),
+        ] {
+            let mut diff_args = vec!["-c", "diff.noprefix=false", "diff", "--no-color"];
+            diff_args.extend(extra_args.iter().copied());
+            diff_args.extend([
+                "--unified=3",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                "HEAD",
+                "--",
+                "src/mod400.rs",
+            ]);
+            let dst_nonl_diff =
+                String::from_utf8_lossy(&gen_repo.git(&diff_args).stdout).into_owned();
+            let dst_stripped = dst_nonl_diff.replace("\\ No newline at end of file\n", "");
+            assert_ne!(dst_stripped, dst_nonl_diff);
+            let dst_stripped_out =
+                run_script_stdin_in(Some(target_repo.path()), &["--stdin"], &dst_stripped);
+            assert_eq!(
+                dst_stripped_out.status.code(),
+                Some(2),
+                "{fmt_label} {idx_mode}: stripped destination no-newline marker must exit 2; stdout={}, stderr={}",
+                String::from_utf8_lossy(&dst_stripped_out.stdout),
+                String::from_utf8_lossy(&dst_stripped_out.stderr)
+            );
+        }
 
         // 1h. No-op newline-terminated modification exits 2 both inside repo and standalone.
         let noop_nl = concat!(
@@ -5346,9 +5534,10 @@ fn stdin_verifies_newline_terminated_modifications_with_neither_blob_stored() {
             String::from_utf8_lossy(&noop_nl_out.stderr)
         );
 
-        // 2. Valid partial-diff behavior is retained when neither blob is stored in target_repo:
-        //    a longer file with trailing unchanged lines omitted by `-U3` (single-hunk, two-hunk
-        //    with trailing deletion, and `-U0` top-of-file insertion) must still pass accurately.
+        // 2. Valid partial-diff behavior is retained when neither blob is stored in target_repo
+        //    for both full-index and abbreviated-index headers: a longer file with trailing
+        //    unchanged lines omitted by `-U3` (single-hunk, two-hunk with trailing deletion, and
+        //    `-U0` top-of-file insertion) must still pass accurately.
         let mut long_base = String::from("// header\npub fn kept() {}\n");
         for i in 0..10 {
             long_base.push_str(&format!("pub fn tail_{i}() -> usize {{ {i} }}\n"));
@@ -5369,126 +5558,129 @@ fn stdin_verifies_newline_terminated_modifications_with_neither_blob_stored() {
         assert_blob_absent(&target_repo, &long_base_oid, fmt_label);
         assert_blob_absent(&target_repo, &long_edit_oid, fmt_label);
 
-        let partial_u3 = String::from_utf8_lossy(
-            &gen_repo
-                .git(&[
-                    "-c",
-                    "diff.noprefix=false",
-                    "diff",
-                    "--no-color",
-                    "--full-index",
-                    "--unified=3",
-                    "--src-prefix=a/",
-                    "--dst-prefix=b/",
-                    "HEAD",
-                    "--",
-                    "src/partial.rs",
-                ])
-                .stdout,
-        )
-        .into_owned();
-        assert!(
-            partial_u3.contains("@@ -1,4 +1,6 @@"),
-            "{fmt_label}: expected partial -U3 hunk starting at line 1, got:\n{partial_u3}"
-        );
-        let partial_u3_in =
-            run_script_stdin_in(Some(target_repo.path()), &["--stdin"], &partial_u3);
-        assert_eq!(
-            partial_u3_in.status.code(),
-            Some(0),
-            "{fmt_label}: valid partial -U3 diff with neither blob stored must pass; stderr={}",
-            String::from_utf8_lossy(&partial_u3_in.stderr)
-        );
-        assert!(
-            String::from_utf8_lossy(&partial_u3_in.stdout).contains("2 non-test src/ lines added"),
-            "stdout={}",
-            String::from_utf8_lossy(&partial_u3_in.stdout)
-        );
-        let partial_u3_standalone = run_script_stdin(&["--stdin"], &partial_u3);
-        assert_eq!(
-            partial_u3_standalone.status.code(),
-            Some(0),
-            "{fmt_label}: standalone partial -U3 diff must pass; stderr={}",
-            String::from_utf8_lossy(&partial_u3_standalone.stderr)
-        );
-        assert!(
-            String::from_utf8_lossy(&partial_u3_standalone.stdout)
-                .contains("2 non-test src/ lines added"),
-            "stdout={}",
-            String::from_utf8_lossy(&partial_u3_standalone.stdout)
-        );
-
-        // Two-hunk partial diff on the longer file (top insertion + trailing deletion after gap).
         let long_two_hunk = long_edit.replacen("pub fn tail_9() -> usize { 9 }\n", "", 1);
-        gen_repo.write_file("src/partial.rs", &long_two_hunk);
-        let two_hunk_diff = String::from_utf8_lossy(
-            &gen_repo
-                .git(&[
-                    "-c",
-                    "diff.noprefix=false",
-                    "diff",
-                    "--no-color",
-                    "--full-index",
-                    "--unified=1",
-                    "--src-prefix=a/",
-                    "--dst-prefix=b/",
-                    "HEAD",
-                    "--",
-                    "src/partial.rs",
-                ])
-                .stdout,
-        )
-        .into_owned();
-        let two_hunk_in =
-            run_script_stdin_in(Some(target_repo.path()), &["--stdin"], &two_hunk_diff);
-        assert_eq!(
-            two_hunk_in.status.code(),
-            Some(0),
-            "{fmt_label}: valid two-hunk partial diff with neither blob stored must pass; stderr={}",
-            String::from_utf8_lossy(&two_hunk_in.stderr)
-        );
-        assert!(
-            String::from_utf8_lossy(&two_hunk_in.stdout).contains("2 non-test src/ lines added"),
-            "stdout={}",
-            String::from_utf8_lossy(&two_hunk_in.stdout)
-        );
-
-        // Top-of-file `-U0` insertion (`@@ -0,0 +1,2 @@`) on the longer file.
         let top_insert = format!("pub const T0: usize = 0;\npub const T1: usize = 1;\n{long_base}");
-        gen_repo.write_file("src/partial.rs", &top_insert);
-        let top_u0_diff = String::from_utf8_lossy(
-            &gen_repo
-                .git(&[
-                    "-c",
-                    "diff.noprefix=false",
-                    "diff",
-                    "--no-color",
-                    "--full-index",
-                    "--unified=0",
-                    "--src-prefix=a/",
-                    "--dst-prefix=b/",
-                    "HEAD",
-                    "--",
-                    "src/partial.rs",
-                ])
-                .stdout,
-        )
-        .into_owned();
-        assert!(
-            top_u0_diff.contains("@@ -0,0 +1,2 @@"),
-            "{fmt_label}: expected @@ -0,0 +1,2 @@ hunk, got:\n{top_u0_diff}"
-        );
-        let top_u0_in = run_script_stdin_in(Some(target_repo.path()), &["--stdin"], &top_u0_diff);
-        assert_eq!(
-            top_u0_in.status.code(),
-            Some(0),
-            "{fmt_label}: valid -U0 top insertion on longer file with neither blob stored must pass; stderr={}",
-            String::from_utf8_lossy(&top_u0_in.stderr)
-        );
-        assert!(
-            String::from_utf8_lossy(&top_u0_in.stdout).contains("2 non-test src/ lines added"),
-            "stdout={}",
-            String::from_utf8_lossy(&top_u0_in.stdout)
-        );
+
+        for (idx_mode, cfg_args, diff_flag) in [
+            ("full-index", vec![], Some("--full-index")),
+            ("abbreviated-index", vec![], None),
+            ("abbrev5-index", vec!["-c", "core.abbrev=5"], None),
+        ] {
+            gen_repo.write_file("src/partial.rs", &long_edit);
+            let mut u3_args = vec!["-c", "diff.noprefix=false"];
+            u3_args.extend(cfg_args.iter().copied());
+            u3_args.extend(["diff", "--no-color"]);
+            if let Some(flag) = diff_flag {
+                u3_args.push(flag);
+            }
+            u3_args.extend([
+                "--unified=3",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                "HEAD",
+                "--",
+                "src/partial.rs",
+            ]);
+            let partial_u3 = String::from_utf8_lossy(&gen_repo.git(&u3_args).stdout).into_owned();
+            assert!(
+                partial_u3.contains("@@ -1,4 +1,6 @@"),
+                "{fmt_label} {idx_mode}: expected partial -U3 hunk starting at line 1, got:\n{partial_u3}"
+            );
+            let partial_u3_in =
+                run_script_stdin_in(Some(target_repo.path()), &["--stdin"], &partial_u3);
+            assert_eq!(
+                partial_u3_in.status.code(),
+                Some(0),
+                "{fmt_label} {idx_mode}: valid partial -U3 diff with neither blob stored must pass; stderr={}",
+                String::from_utf8_lossy(&partial_u3_in.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&partial_u3_in.stdout)
+                    .contains("2 non-test src/ lines added"),
+                "stdout={}",
+                String::from_utf8_lossy(&partial_u3_in.stdout)
+            );
+            let partial_u3_standalone = run_script_stdin(&["--stdin"], &partial_u3);
+            assert_eq!(
+                partial_u3_standalone.status.code(),
+                Some(0),
+                "{fmt_label} {idx_mode}: standalone partial -U3 diff must pass; stderr={}",
+                String::from_utf8_lossy(&partial_u3_standalone.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&partial_u3_standalone.stdout)
+                    .contains("2 non-test src/ lines added"),
+                "stdout={}",
+                String::from_utf8_lossy(&partial_u3_standalone.stdout)
+            );
+
+            // Two-hunk partial diff on the longer file (top insertion + trailing deletion after gap).
+            gen_repo.write_file("src/partial.rs", &long_two_hunk);
+            let mut two_args = vec!["-c", "diff.noprefix=false"];
+            two_args.extend(cfg_args.iter().copied());
+            two_args.extend(["diff", "--no-color"]);
+            if let Some(flag) = diff_flag {
+                two_args.push(flag);
+            }
+            two_args.extend([
+                "--unified=1",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                "HEAD",
+                "--",
+                "src/partial.rs",
+            ]);
+            let two_hunk_diff =
+                String::from_utf8_lossy(&gen_repo.git(&two_args).stdout).into_owned();
+            let two_hunk_in =
+                run_script_stdin_in(Some(target_repo.path()), &["--stdin"], &two_hunk_diff);
+            assert_eq!(
+                two_hunk_in.status.code(),
+                Some(0),
+                "{fmt_label} {idx_mode}: valid two-hunk partial diff with neither blob stored must pass; stderr={}",
+                String::from_utf8_lossy(&two_hunk_in.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&two_hunk_in.stdout)
+                    .contains("2 non-test src/ lines added"),
+                "stdout={}",
+                String::from_utf8_lossy(&two_hunk_in.stdout)
+            );
+
+            // Top-of-file `-U0` insertion (`@@ -0,0 +1,2 @@`) on the longer file.
+            gen_repo.write_file("src/partial.rs", &top_insert);
+            let mut u0_args = vec!["-c", "diff.noprefix=false"];
+            u0_args.extend(cfg_args.iter().copied());
+            u0_args.extend(["diff", "--no-color"]);
+            if let Some(flag) = diff_flag {
+                u0_args.push(flag);
+            }
+            u0_args.extend([
+                "--unified=0",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                "HEAD",
+                "--",
+                "src/partial.rs",
+            ]);
+            let top_u0_diff = String::from_utf8_lossy(&gen_repo.git(&u0_args).stdout).into_owned();
+            assert!(
+                top_u0_diff.contains("@@ -0,0 +1,2 @@"),
+                "{fmt_label} {idx_mode}: expected @@ -0,0 +1,2 @@ hunk, got:\n{top_u0_diff}"
+            );
+            let top_u0_in =
+                run_script_stdin_in(Some(target_repo.path()), &["--stdin"], &top_u0_diff);
+            assert_eq!(
+                top_u0_in.status.code(),
+                Some(0),
+                "{fmt_label} {idx_mode}: valid -U0 top insertion on longer file with neither blob stored must pass; stderr={}",
+                String::from_utf8_lossy(&top_u0_in.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&top_u0_in.stdout).contains("2 non-test src/ lines added"),
+                "stdout={}",
+                String::from_utf8_lossy(&top_u0_in.stdout)
+            );
+        }
     }
 }

@@ -1748,21 +1748,20 @@ def reconstruct_src_from_dst(
 
 def reconstruct_contiguous_from_hunks(
     rec: FileRecord,
-) -> Optional[Tuple[List[bytes], List[bytes], bool, List[Tuple[int, int]]]]:
+) -> Optional[Tuple[List[bytes], List[bytes], bool]]:
     if not rec.hunks:
         return None
     src_pos = 0
     dst_pos = 0
     src_lines: List[bytes] = []
     dst_lines: List[bytes] = []
-    boundaries: List[Tuple[int, int]] = []
     for idx, (old_start, old_count, new_start, new_count, ops) in enumerate(rec.hunks):
         old_before = old_start - 1 if old_count > 0 else old_start
         new_before = new_start - 1 if new_count > 0 else new_start
         if old_before != src_pos or new_before != dst_pos:
             if idx == 0:
                 return None
-            return (src_lines, dst_lines, False, boundaries)
+            return (src_lines, dst_lines, False)
         for kind, payload in ops:
             if kind == "+":
                 dst_lines.append(payload)
@@ -1775,30 +1774,70 @@ def reconstruct_contiguous_from_hunks(
             elif kind == "-":
                 src_lines.append(payload)
                 src_pos += 1
-        if idx + 1 < len(rec.hunks):
-            boundaries.append((src_pos, dst_pos))
     if src_pos != rec.old_after or dst_pos != rec.new_after:
         raise RuntimeError(f"internal hunk accounting mismatch for {rec.dst_path}")
-    return (src_lines, dst_lines, True, boundaries)
+    return (src_lines, dst_lines, True)
 
 
-def matches_full_blob_oid(
-    lines: List[bytes], expected_oid: Optional[str], repo_obj_format: str
-) -> Optional[str]:
+def is_valid_blob_oid_prefix(expected_oid: Optional[str], repo_obj_format: str) -> bool:
+    if expected_oid is None or is_all_zeros(expected_oid):
+        return False
     full_oid_len = (
         len(EMPTY_BLOB_SHA256) if repo_obj_format == "sha256" else len(EMPTY_BLOB_SHA1)
     )
-    if expected_oid is None or len(expected_oid) != full_oid_len:
+    return 4 <= len(expected_oid) <= full_oid_len
+
+
+def matches_blob_oid(
+    lines: List[bytes], expected_oid: Optional[str], repo_obj_format: str
+) -> Optional[str]:
+    if not is_valid_blob_oid_prefix(expected_oid, repo_obj_format):
         return None
+    assert expected_oid is not None
+    nl_bytes = (b"\n".join(lines) + b"\n") if lines else b""
+    if git_blob_oid(nl_bytes, repo_obj_format).startswith(expected_oid):
+        return "nl"
     if (
         lines
         and lines[-1] != b""
-        and git_blob_oid(b"\n".join(lines), repo_obj_format) == expected_oid
+        and git_blob_oid(b"\n".join(lines), repo_obj_format).startswith(expected_oid)
     ):
         return "no_nl"
-    nl_bytes = (b"\n".join(lines) + b"\n") if lines else b""
-    if git_blob_oid(nl_bytes, repo_obj_format) == expected_oid:
-        return "nl"
+    return None
+
+
+def find_established_eof_prefix(
+    lines: List[bytes],
+    limit_exclusive: int,
+    expected_oid: Optional[str],
+    repo_obj_format: str,
+) -> Optional[int]:
+    if not is_valid_blob_oid_prefix(expected_oid, repo_obj_format):
+        return None
+    assert expected_oid is not None
+    max_prefix = min(len(lines), limit_exclusive - 1)
+    if max_prefix < 0:
+        return None
+    hash_fn = hashlib.sha256 if repo_obj_format == "sha256" else hashlib.sha1
+    empty_oid = EMPTY_BLOB_SHA256 if repo_obj_format == "sha256" else EMPTY_BLOB_SHA1
+    if empty_oid.startswith(expected_oid):
+        return 0
+    buf = bytearray()
+    for line_count in range(1, max_prefix + 1):
+        line = lines[line_count - 1]
+        if line_count > 1:
+            buf.append(10)
+        buf.extend(line)
+        h_nl = hash_fn(f"blob {len(buf) + 1}\0".encode("ascii"))
+        h_nl.update(buf)
+        h_nl.update(b"\n")
+        if h_nl.hexdigest().startswith(expected_oid):
+            return line_count
+        if line != b"":
+            h_no_nl = hash_fn(f"blob {len(buf)}\0".encode("ascii"))
+            h_no_nl.update(buf)
+            if h_no_nl.hexdigest().startswith(expected_oid):
+                return line_count
     return None
 
 
@@ -2172,32 +2211,7 @@ def count_stdin_record(
 
     contiguous = reconstruct_contiguous_from_hunks(rec)
     if contiguous is not None:
-        src_lines, dst_lines, all_contiguous, boundaries = contiguous
-        if repo_obj_format is not None and not is_submodule:
-            for s_end, d_end in boundaries:
-                if (
-                    s_end < rec.old_after
-                    and matches_full_blob_oid(
-                        src_lines[:s_end], rec.index_old, repo_obj_format
-                    )
-                    is not None
-                ):
-                    raise RuntimeError(
-                        f"hunk extends past established source EOF at line {s_end} "
-                        f"for {rec.dst_path} ({rec.index_old})"
-                    )
-                if (
-                    d_end < rec.new_after
-                    and matches_full_blob_oid(
-                        dst_lines[:d_end], rec.index_new, repo_obj_format
-                    )
-                    is not None
-                ):
-                    raise RuntimeError(
-                        f"hunk extends past established destination EOF at line {d_end} "
-                        f"for {rec.dst_path} ({rec.index_new})"
-                    )
-
+        src_lines, dst_lines, all_contiguous = contiguous
         if all_contiguous:
             if rec.dst_eof or rec.src_eof:
                 if not dst_lines:
@@ -2220,12 +2234,17 @@ def count_stdin_record(
                 )
 
             if repo_obj_format is not None and not is_submodule:
-                src_match = matches_full_blob_oid(
+                src_match = matches_blob_oid(
                     src_lines, rec.index_old, repo_obj_format
                 )
-                dst_match = matches_full_blob_oid(
+                dst_match = matches_blob_oid(
                     dst_lines, rec.index_new, repo_obj_format
                 )
+                if src_match == "nl" and dst_match == "nl":
+                    cand_dst_nl = (b"\n".join(dst_lines) + b"\n") if dst_lines else b""
+                    return verify_complete_patch_and_count(
+                        rec, cand_dst_nl, repo_obj_format, is_submodule
+                    )
                 if src_match == "no_nl":
                     raise RuntimeError(
                         f"missing source no-newline EOF marker for {rec.dst_path} ({rec.index_old})"
@@ -2239,6 +2258,24 @@ def count_stdin_record(
                     return verify_complete_patch_and_count(
                         rec, cand_dst_nl, repo_obj_format, is_submodule
                     )
+
+        if repo_obj_format is not None and not is_submodule:
+            src_eof_line = find_established_eof_prefix(
+                src_lines, rec.old_after, rec.index_old, repo_obj_format
+            )
+            if src_eof_line is not None:
+                raise RuntimeError(
+                    f"hunk extends past established source EOF at line {src_eof_line} "
+                    f"for {rec.dst_path} ({rec.index_old})"
+                )
+            dst_eof_line = find_established_eof_prefix(
+                dst_lines, rec.new_after, rec.index_new, repo_obj_format
+            )
+            if dst_eof_line is not None:
+                raise RuntimeError(
+                    f"hunk extends past established destination EOF at line {dst_eof_line} "
+                    f"for {rec.dst_path} ({rec.index_new})"
+                )
 
     if not rec.counted or not rec.added_lines:
         return 0
