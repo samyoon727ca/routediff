@@ -219,6 +219,7 @@ else
 fi
 
 python3 - "$TMP_DIFF" "$LIMIT" "$DST_MODE" "$DST_REV" "$REPO_ROOT" <<'PY'
+import hashlib
 import os
 import re
 import subprocess
@@ -1552,9 +1553,9 @@ def verify_dst_bytes(rec: FileRecord, dst_bytes: bytes, source_desc: str) -> Lis
     return dst_lines
 
 
-def verify_patch_reconstructs_dst(
-    rec: FileRecord, src_bytes: bytes, dst_bytes: bytes, source_desc: str
-) -> None:
+def reconstruct_dst_from_src(
+    rec: FileRecord, src_bytes: bytes, source_desc: str
+) -> bytes:
     src_lines = split_git_lines(src_bytes)
     src_no_nl = bool(src_bytes) and not src_bytes.endswith(b"\n")
     out_lines: List[bytes] = []
@@ -1617,15 +1618,16 @@ def verify_patch_reconstructs_dst(
     if not out_lines:
         if rec.dst_eof:
             raise RuntimeError(f"no-newline EOF marker on empty destination in {source_desc}")
-        reconstructed = b""
-    else:
-        dst_no_nl = src_no_nl if tail_count > 0 else rec.dst_eof
-        reconstructed = b"\n".join(out_lines) + (b"" if dst_no_nl else b"\n")
+        return b""
+    dst_no_nl = src_no_nl if tail_count > 0 else rec.dst_eof
+    return b"\n".join(out_lines) + (b"" if dst_no_nl else b"\n")
 
-    if reconstructed != dst_bytes:
-        raise RuntimeError(
-            f"patch hunks do not reconstruct destination blob for {source_desc}"
-        )
+
+def git_blob_oid(data: bytes, obj_format: str) -> str:
+    hasher = hashlib.sha256() if obj_format == "sha256" else hashlib.sha1()
+    hasher.update(f"blob {len(data)}\0".encode("ascii"))
+    hasher.update(data)
+    return hasher.hexdigest()
 
 
 def verify_and_lex_lines(rec: FileRecord, dst_bytes: bytes, source_desc: str) -> int:
@@ -1637,40 +1639,187 @@ def verify_and_lex_lines(rec: FileRecord, dst_bytes: bytes, source_desc: str) ->
     return sum(1 for lineno, _ in rec.added_lines if code_flags[lineno - 1])
 
 
-def is_inside_git_repo() -> bool:
-    proc = subprocess.run(
-        ["git", "--no-pager", "rev-parse", "--git-dir"],
-        capture_output=True,
+def git_env() -> Dict[str, str]:
+    env = os.environ.copy()
+    env["LC_ALL"] = "C"
+    env["LANGUAGE"] = "C"
+    env["LANG"] = "C"
+    return env
+
+
+def detect_git_repo() -> Optional[str]:
+    """Return the repository object format ('sha1' or 'sha256') if inside a
+    valid Git repository, or None only for genuine standalone operation outside
+    any Git repository. Any Git execution, configuration, or repository error
+    raises RuntimeError (exit 2)."""
+    try:
+        proc = subprocess.run(
+            ["git", "--no-pager", "rev-parse", "--git-dir", "--show-object-format"],
+            capture_output=True,
+            env=git_env(),
+        )
+    except OSError as e:
+        raise RuntimeError(f"failed to execute git for repository discovery: {e}")
+
+    if proc.returncode == 0:
+        lines = proc.stdout.decode("utf-8", errors="surrogateescape").splitlines()
+        if len(lines) < 2 or not lines[0] or lines[-1] not in ("sha1", "sha256"):
+            raise RuntimeError(
+                f"unexpected output from git rev-parse --git-dir --show-object-format: {proc.stdout!r}"
+            )
+        return lines[-1]
+
+    err_text = proc.stderr.decode("utf-8", errors="replace")
+    err_lines = [line for line in err_text.splitlines() if line]
+    explicit_repo_env = any(
+        k in os.environ
+        for k in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_WORK_TREE")
     )
-    return proc.returncode == 0
+    if proc.returncode == 128 and not explicit_repo_env and proc.stdout == b"":
+        if err_lines == [
+            "fatal: not a git repository (or any of the parent directories): .git"
+        ]:
+            return None
+        if (
+            len(err_lines) == 2
+            and err_lines[0].startswith(
+                "fatal: not a git repository (or any parent up to mount point "
+            )
+            and err_lines[0].endswith(")")
+            and err_lines[1]
+            == "Stopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set)."
+        ):
+            return None
+
+    err = err_text.strip()
+    raise RuntimeError(f"git repository discovery failed (exit {proc.returncode}): {err}")
 
 
 def load_stdin_blob(
-    blob_hash: str, in_git_repo: bool, cache: Dict[str, Optional[bytes]]
-) -> Optional[bytes]:
+    blob_hash: str,
+    in_git_repo: bool,
+    cache: Dict[str, Optional[Tuple[str, bytes]]],
+) -> Optional[Tuple[str, bytes]]:
     if not in_git_repo:
         return None
     if blob_hash in cache:
         return cache[blob_hash]
-    t_proc = subprocess.run(
-        ["git", "--no-pager", "cat-file", "-t", blob_hash],
-        capture_output=True,
-    )
-    if t_proc.returncode != 0 or t_proc.stdout.strip() != b"blob":
+    env = git_env()
+    try:
+        d_proc = subprocess.run(
+            ["git", "--no-pager", "rev-parse", f"--disambiguate={blob_hash}"],
+            capture_output=True,
+            env=env,
+        )
+    except OSError as e:
+        raise RuntimeError(f"failed to execute git for object lookup ({blob_hash}): {e}")
+    if d_proc.returncode != 0:
+        err = d_proc.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(
+            f"git object lookup failed for {blob_hash} (exit {d_proc.returncode}): {err}"
+        )
+    matches = [
+        line
+        for line in d_proc.stdout.decode("utf-8", errors="replace").splitlines()
+        if line
+    ]
+    if not matches:
         cache[blob_hash] = None
         return None
-    b_proc = subprocess.run(
-        ["git", "--no-pager", "cat-file", "blob", blob_hash],
-        capture_output=True,
-    )
-    result = b_proc.stdout if b_proc.returncode == 0 else None
+    if len(matches) > 1:
+        raise RuntimeError(
+            f"ambiguous git object ID {blob_hash} ({len(matches)} matching objects)"
+        )
+    full_oid = matches[0]
+    if not full_oid.startswith(blob_hash):
+        raise RuntimeError(
+            f"unexpected git object match {full_oid} for index hash {blob_hash}"
+        )
+
+    try:
+        t_proc = subprocess.run(
+            ["git", "--no-pager", "cat-file", "-t", full_oid],
+            capture_output=True,
+            env=env,
+        )
+    except OSError as e:
+        raise RuntimeError(f"failed to execute git cat-file -t ({full_oid}): {e}")
+    if t_proc.returncode != 0:
+        err = t_proc.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(
+            f"git cat-file -t failed for {blob_hash} ({full_oid}, exit {t_proc.returncode}): {err}"
+        )
+    obj_type = t_proc.stdout.decode("utf-8", errors="replace").strip()
+    if obj_type != "blob":
+        raise RuntimeError(
+            f"index object ID {blob_hash} resolves to {obj_type} ({full_oid}), expected blob"
+        )
+
+    try:
+        b_proc = subprocess.run(
+            ["git", "--no-pager", "cat-file", "blob", full_oid],
+            capture_output=True,
+            env=env,
+        )
+    except OSError as e:
+        raise RuntimeError(f"failed to execute git cat-file blob ({full_oid}): {e}")
+    if b_proc.returncode != 0:
+        err = b_proc.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(
+            f"git cat-file blob failed for {blob_hash} ({full_oid}, exit {b_proc.returncode}): {err}"
+        )
+    result = (full_oid, b_proc.stdout)
     cache[blob_hash] = result
     return result
 
 
 def count_stdin_record(
-    rec: FileRecord, in_git_repo: bool, blob_cache: Dict[str, Optional[bytes]]
+    rec: FileRecord,
+    repo_obj_format: Optional[str],
+    blob_cache: Dict[str, Optional[Tuple[str, bytes]]],
 ) -> int:
+    in_git_repo = repo_obj_format is not None
+
+    if rec.state == "FILE_HEADER":
+        if (
+            rec.new_file_mode is not None
+            and rec.index_new is not None
+            and not is_all_zeros(rec.index_new)
+        ):
+            dst_entry = load_stdin_blob(rec.index_new, in_git_repo, blob_cache)
+            if dst_entry is not None and dst_entry[1] != b"":
+                raise RuntimeError(
+                    f"empty new file index hash {rec.index_new} resolves to non-empty blob"
+                )
+        if (
+            rec.deleted_file_mode is not None
+            and rec.index_old is not None
+            and not is_all_zeros(rec.index_old)
+        ):
+            src_entry = load_stdin_blob(rec.index_old, in_git_repo, blob_cache)
+            if src_entry is not None and src_entry[1] != b"":
+                raise RuntimeError(
+                    f"empty deleted file index hash {rec.index_old} resolves to non-empty blob"
+                )
+        return 0
+
+    if rec.state == "AFTER_BINARY":
+        src_entry: Optional[Tuple[str, bytes]] = None
+        dst_entry: Optional[Tuple[str, bytes]] = None
+        if rec.index_old is not None and not is_all_zeros(rec.index_old):
+            src_entry = load_stdin_blob(rec.index_old, in_git_repo, blob_cache)
+        if rec.index_new is not None and not is_all_zeros(rec.index_new):
+            dst_entry = load_stdin_blob(rec.index_new, in_git_repo, blob_cache)
+        if src_entry is not None and dst_entry is not None and (
+            src_entry[0] == dst_entry[0] or src_entry[1] == dst_entry[1]
+        ):
+            raise RuntimeError(f"binary diff blobs are identical for {rec.dst_path}")
+        if rec.src_path == "/dev/null" and dst_entry is not None and dst_entry[1] == b"":
+            raise RuntimeError(f"binary new file resolves to empty blob for {rec.dst_path}")
+        if rec.dst_deleted and src_entry is not None and src_entry[1] == b"":
+            raise RuntimeError(f"binary deleted file resolves to empty blob for {rec.src_path}")
+        return 0
+
     if rec.state != "IN_HUNK":
         return 0
 
@@ -1680,40 +1829,86 @@ def count_stdin_record(
             and rec.index_old is not None
             and not is_all_zeros(rec.index_old)
         ):
-            src_blob = load_stdin_blob(rec.index_old, in_git_repo, blob_cache)
+            src_entry = load_stdin_blob(rec.index_old, in_git_repo, blob_cache)
+            src_blob = src_entry[1] if src_entry is not None else None
+            if src_blob is None and is_empty_blob_hash(rec.index_old, require_full=True):
+                src_blob = b""
             if src_blob is not None:
-                verify_patch_reconstructs_dst(
-                    rec, src_blob, b"", f"{rec.src_path} (blob {rec.index_old})"
-                )
+                source_desc = f"{rec.src_path} (blob {rec.index_old})"
+                reconstructed = reconstruct_dst_from_src(rec, src_blob, source_desc)
+                if reconstructed != b"":
+                    raise RuntimeError(
+                        f"patch hunks do not reconstruct empty destination for {source_desc}"
+                    )
         return 0
 
     assert rec.dst_path is not None
+    is_submodule = rec.effective_dst_mode() == "160000"
+
+    dst_entry = None
     dst_blob: Optional[bytes] = None
     if (
-        rec.effective_dst_mode() != "160000"
+        not is_submodule
         and rec.index_new is not None
         and not is_all_zeros(rec.index_new)
     ):
-        dst_blob = load_stdin_blob(rec.index_new, in_git_repo, blob_cache)
-        if dst_blob is None and is_empty_blob_hash(rec.index_new, require_full=True):
+        dst_entry = load_stdin_blob(rec.index_new, in_git_repo, blob_cache)
+        if dst_entry is not None:
+            dst_blob = dst_entry[1]
+        elif is_empty_blob_hash(rec.index_new, require_full=True):
             dst_blob = b""
+
+    src_entry = None
+    src_blob: Optional[bytes] = None
+    if rec.src_path == "/dev/null":
+        src_blob = b""
+    elif (
+        not is_submodule
+        and rec.index_old is not None
+        and not is_all_zeros(rec.index_old)
+    ):
+        src_entry = load_stdin_blob(rec.index_old, in_git_repo, blob_cache)
+        if src_entry is not None:
+            src_blob = src_entry[1]
+        elif is_empty_blob_hash(rec.index_old, require_full=True):
+            src_blob = b""
+
+    if src_entry is not None and dst_entry is not None and src_entry[0] == dst_entry[0]:
+        raise RuntimeError(
+            f"index old and new hashes resolve to the same blob {src_entry[0]} for {rec.dst_path}"
+        )
 
     if dst_blob is not None:
         source_desc = f"{rec.dst_path} (blob {rec.index_new})"
-        src_blob: Optional[bytes] = None
-        if rec.src_path == "/dev/null":
-            src_blob = b""
-        elif (
-            rec.effective_dst_mode() != "160000"
-            and rec.index_old is not None
-            and not is_all_zeros(rec.index_old)
-        ):
-            src_blob = load_stdin_blob(rec.index_old, in_git_repo, blob_cache)
-            if src_blob is None and is_empty_blob_hash(rec.index_old, require_full=True):
-                src_blob = b""
         if src_blob is not None:
-            verify_patch_reconstructs_dst(rec, src_blob, dst_blob, source_desc)
+            reconstructed = reconstruct_dst_from_src(rec, src_blob, source_desc)
+            if reconstructed != dst_blob:
+                raise RuntimeError(
+                    f"patch hunks do not reconstruct destination blob for {source_desc}"
+                )
         dst_lines = verify_dst_bytes(rec, dst_blob, source_desc)
+        if not rec.counted or not rec.added_lines:
+            return 0
+        code_flags = lex_rust_lines(dst_lines, complete=True)
+        assert code_flags is not None
+        return sum(1 for lineno, _ in rec.added_lines if code_flags[lineno - 1])
+
+    if src_blob is not None and rec.src_path != "/dev/null":
+        source_desc = f"{rec.dst_path} (from source blob {rec.index_old})"
+        reconstructed = reconstruct_dst_from_src(rec, src_blob, source_desc)
+        if src_entry is not None and repo_obj_format is not None:
+            actual_oid = git_blob_oid(reconstructed, repo_obj_format)
+            if actual_oid == src_entry[0]:
+                raise RuntimeError(
+                    f"patch hunks leave source blob {src_entry[0]} unchanged for {source_desc}"
+                )
+            if not is_submodule and rec.index_new is not None and not is_all_zeros(rec.index_new):
+                if not actual_oid.startswith(rec.index_new):
+                    raise RuntimeError(
+                        f"reconstructed destination blob hash {actual_oid} does not match "
+                        f"index destination hash {rec.index_new} for {source_desc}"
+                    )
+        dst_lines = verify_dst_bytes(rec, reconstructed, source_desc)
         if not rec.counted or not rec.added_lines:
             return 0
         code_flags = lex_rust_lines(dst_lines, complete=True)
@@ -1767,12 +1962,12 @@ def main() -> int:
 
     file_counts: Dict[str, int] = {}
     total = 0
-    in_git_repo = is_inside_git_repo() if dst_mode == "stdin" else False
-    blob_cache: Dict[str, Optional[bytes]] = {}
+    blob_cache: Dict[str, Optional[Tuple[str, bytes]]] = {}
     try:
+        repo_obj_format = detect_git_repo() if dst_mode == "stdin" else None
         for rec in records:
             if dst_mode == "stdin":
-                count = count_stdin_record(rec, in_git_repo, blob_cache)
+                count = count_stdin_record(rec, repo_obj_format, blob_cache)
             else:
                 if (
                     not rec.counted

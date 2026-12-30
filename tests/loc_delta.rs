@@ -47,6 +47,14 @@ struct TempRepo {
 
 impl TempRepo {
     fn new(label: &str) -> Self {
+        Self::new_with_init(label, &["init", "-b", "main"])
+    }
+
+    fn new_sha256(label: &str) -> Self {
+        Self::new_with_init(label, &["init", "--object-format=sha256", "-b", "main"])
+    }
+
+    fn new_with_init(label: &str, init_args: &[&str]) -> Self {
         let id = COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
             "routediff-loc-delta-{label}-{}-{id}",
@@ -55,7 +63,7 @@ impl TempRepo {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create temp repo dir");
         let repo = Self { dir };
-        repo.git(&["init", "-b", "main"]);
+        repo.git(init_args);
         repo.git(&["config", "user.name", "RouteDiff Test"]);
         repo.git(&["config", "user.email", "test@routediff.invalid"]);
         repo.write_file("README.md", "# test\n");
@@ -118,10 +126,22 @@ fn run_script_with_env(cwd: &Path, args: &[&str], envs: &[(&str, &str)]) -> Outp
 }
 
 fn run_script_stdin_in(cwd: Option<&Path>, args: &[&str], input: &str) -> Output {
+    run_script_stdin_in_with_env(cwd, args, input, &[])
+}
+
+fn run_script_stdin_in_with_env(
+    cwd: Option<&Path>,
+    args: &[&str],
+    input: &str,
+    envs: &[(&str, &str)],
+) -> Output {
     let mut cmd = Command::new("bash");
     clear_git_repo_env(&mut cmd);
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
+    }
+    for (k, v) in envs {
+        cmd.env(k, v);
     }
     let mut child = cmd
         .arg(script_path())
@@ -3025,5 +3045,842 @@ fn stdin_verifies_available_blob_even_for_continuous_prefix_from_line_one() {
         "missing no-newline marker on no-newline blob must exit 2; stdout={}, stderr={}",
         String::from_utf8_lossy(&missing_eof_out.stdout),
         String::from_utf8_lossy(&missing_eof_out.stderr)
+    );
+}
+
+fn sha1_hex(data: &[u8]) -> String {
+    let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
+    let bit_len = (data.len() as u64) * 8;
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for offset in (0..msg.len()).step_by(64) {
+        let chunk = &msg[offset..offset + 64];
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[4 * i],
+                chunk[4 * i + 1],
+                chunk[4 * i + 2],
+                chunk[4 * i + 3],
+            ]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = h;
+        for (i, &word) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A827999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9EBA1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDCu32),
+                _ => (b ^ c ^ d, 0xCA62C1D6u32),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(word);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    }
+    format!(
+        "{:08x}{:08x}{:08x}{:08x}{:08x}",
+        h[0], h[1], h[2], h[3], h[4]
+    )
+}
+
+fn git_sha1_blob_hex(content: &[u8]) -> String {
+    let mut buf = format!("blob {}\0", content.len()).into_bytes();
+    buf.extend_from_slice(content);
+    sha1_hex(&buf)
+}
+
+fn write_git_blob(repo: &TempRepo, content: &[u8]) -> String {
+    let mut cmd = Command::new("git");
+    clear_git_repo_env(&mut cmd);
+    let mut child = cmd
+        .current_dir(repo.path())
+        .args(["hash-object", "-w", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn git hash-object");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(content)
+        .expect("write blob");
+    let out = child.wait_with_output().expect("wait git hash-object");
+    assert!(
+        out.status.success(),
+        "git hash-object failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout)
+        .expect("UTF-8 blob hash")
+        .trim()
+        .to_string()
+}
+
+#[test]
+fn stdin_fails_closed_on_git_errors_non_blob_ids_and_ambiguous_hashes() {
+    let repo = TempRepo::new("stdin-git-errors-and-types");
+    repo.write_file(
+        "src/main.rs",
+        concat!(
+            "use std::process::ExitCode;\n",
+            "\n",
+            "fn main() -> ExitCode {\n",
+            "    ExitCode::SUCCESS\n",
+            "}\n",
+        ),
+    );
+    repo.git(&["add", "src/main.rs"]);
+    repo.git(&["commit", "-m", "add src/main.rs"]);
+    repo.git(&["tag", "-a", "v0.1.0", "-m", "annotated release tag"]);
+
+    let main_blob = String::from_utf8(repo.git(&["rev-parse", "HEAD:src/main.rs"]).stdout)
+        .expect("UTF-8 main blob")
+        .trim()
+        .to_string();
+    let head_commit = String::from_utf8(repo.git(&["rev-parse", "HEAD"]).stdout)
+        .expect("UTF-8 head commit")
+        .trim()
+        .to_string();
+    let src_tree = String::from_utf8(repo.git(&["rev-parse", "HEAD:src"]).stdout)
+        .expect("UTF-8 src tree")
+        .trim()
+        .to_string();
+    let tag_obj = String::from_utf8(repo.git(&["rev-parse", "v0.1.0"]).stdout)
+        .expect("UTF-8 tag object")
+        .trim()
+        .to_string();
+
+    // Shortened 1-line new-file patch retaining src/main.rs's full index header.
+    let shortened_main = format!(
+        concat!(
+            "diff --git a/src/main.rs b/src/main.rs\n",
+            "new file mode 100644\n",
+            "index 0000000000000000000000000000000000000000..{main_blob}\n",
+            "--- /dev/null\n",
+            "+++ b/src/main.rs\n",
+            "@@ -0,0 +1,1 @@\n",
+            "+use std::process::ExitCode;\n",
+        ),
+        main_blob = main_blob,
+    );
+
+    // Baseline: shortened patch exits 2 inside repo.
+    let normal_out = run_script_stdin_in(Some(repo.path()), &["--stdin"], &shortened_main);
+    assert_eq!(
+        normal_out.status.code(),
+        Some(2),
+        "shortened new-file patch must exit 2; stdout={}, stderr={}",
+        String::from_utf8_lossy(&normal_out.stdout),
+        String::from_utf8_lossy(&normal_out.stderr)
+    );
+
+    // 1. Failing Git configurations inside a repo must fail closed (exit 2), never fall back
+    //    silently to standalone mode.
+    let bad_cfg_path = repo.path().join("bad-global.gitconfig");
+    fs::write(&bad_cfg_path, "[broken\n").expect("write bad gitconfig");
+    let bad_cfg_str = bad_cfg_path.to_str().expect("UTF-8 path");
+    for (label, env_pair) in [
+        ("GIT_CONFIG_COUNT=bogus", ("GIT_CONFIG_COUNT", "bogus")),
+        (
+            "GIT_CONFIG_PARAMETERS=unterminated",
+            ("GIT_CONFIG_PARAMETERS", "'unterminated"),
+        ),
+        (
+            "GIT_DIR=nonexistent",
+            ("GIT_DIR", "/nonexistent/routediff-git-dir"),
+        ),
+        (
+            "GIT_OBJECT_DIRECTORY=nonexistent",
+            ("GIT_OBJECT_DIRECTORY", "/nonexistent/routediff-objects"),
+        ),
+        (
+            "GIT_COMMON_DIR=nonexistent",
+            ("GIT_COMMON_DIR", "/nonexistent/routediff-common"),
+        ),
+        (
+            "GIT_CONFIG_GLOBAL=malformed",
+            ("GIT_CONFIG_GLOBAL", bad_cfg_str),
+        ),
+    ] {
+        let out = run_script_stdin_in_with_env(
+            Some(repo.path()),
+            &["--stdin"],
+            &shortened_main,
+            &[env_pair],
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{label} must exit 2 rather than disabling repo verification; stdout={}, stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // Corrupt .git/config in a disposable repo must also fail closed (exit 2).
+    let corrupt_repo = TempRepo::new("stdin-corrupt-config");
+    let cfg_path = corrupt_repo.path().join(".git/config");
+    let mut cfg_contents = fs::read_to_string(&cfg_path).expect("read .git/config");
+    cfg_contents.push_str("\n[corrupt\n");
+    fs::write(&cfg_path, cfg_contents).expect("corrupt .git/config");
+    let corrupt_out = run_script_stdin_in(Some(corrupt_repo.path()), &["--stdin"], &shortened_main);
+    assert_eq!(
+        corrupt_out.status.code(),
+        Some(2),
+        "corrupt .git/config must exit 2; stdout={}, stderr={}",
+        String::from_utf8_lossy(&corrupt_out.stdout),
+        String::from_utf8_lossy(&corrupt_out.stderr)
+    );
+
+    // 2. Non-blob object IDs (commit, tree, tag — both full and abbreviated) in index headers
+    //    must fail closed (exit 2) on new, modified, deleted, and binary records.
+    for (label, oid) in [
+        ("head-commit-full", head_commit.as_str()),
+        ("head-commit-short", &head_commit[..7]),
+        ("src-tree-full", src_tree.as_str()),
+        ("src-tree-short", &src_tree[..7]),
+        ("annotated-tag-full", tag_obj.as_str()),
+    ] {
+        let new_file_patch = format!(
+            concat!(
+                "diff --git a/src/main.rs b/src/main.rs\n",
+                "new file mode 100644\n",
+                "index 0000000000000000000000000000000000000000..{oid}\n",
+                "--- /dev/null\n",
+                "+++ b/src/main.rs\n",
+                "@@ -0,0 +1,1 @@\n",
+                "+use std::process::ExitCode;\n",
+            ),
+            oid = oid,
+        );
+        let new_out = run_script_stdin_in(Some(repo.path()), &["--stdin"], &new_file_patch);
+        assert_eq!(
+            new_out.status.code(),
+            Some(2),
+            "new file with non-blob dst {label} must exit 2; stdout={}, stderr={}",
+            String::from_utf8_lossy(&new_out.stdout),
+            String::from_utf8_lossy(&new_out.stderr)
+        );
+
+        let mod_old_patch = format!(
+            concat!(
+                "diff --git a/src/main.rs b/src/main.rs\n",
+                "index {oid}..deadbeef11111111111111111111111111111111 100644\n",
+                "--- a/src/main.rs\n",
+                "+++ b/src/main.rs\n",
+                "@@ -1,1 +1,2 @@\n",
+                " use std::process::ExitCode;\n",
+                "+pub const X: usize = 1;\n",
+            ),
+            oid = oid,
+        );
+        let mod_out = run_script_stdin_in(Some(repo.path()), &["--stdin"], &mod_old_patch);
+        assert_eq!(
+            mod_out.status.code(),
+            Some(2),
+            "modified file with non-blob src {label} must exit 2; stdout={}, stderr={}",
+            String::from_utf8_lossy(&mod_out.stdout),
+            String::from_utf8_lossy(&mod_out.stderr)
+        );
+
+        let del_patch = format!(
+            concat!(
+                "diff --git a/src/main.rs b/src/main.rs\n",
+                "deleted file mode 100644\n",
+                "index {oid}..0000000000000000000000000000000000000000\n",
+                "--- a/src/main.rs\n",
+                "+++ /dev/null\n",
+                "@@ -1,1 +0,0 @@\n",
+                "-use std::process::ExitCode;\n",
+            ),
+            oid = oid,
+        );
+        let del_out = run_script_stdin_in(Some(repo.path()), &["--stdin"], &del_patch);
+        assert_eq!(
+            del_out.status.code(),
+            Some(2),
+            "deleted file with non-blob src {label} must exit 2; stdout={}, stderr={}",
+            String::from_utf8_lossy(&del_out.stdout),
+            String::from_utf8_lossy(&del_out.stderr)
+        );
+
+        let bin_patch = format!(
+            concat!(
+                "diff --git a/fixtures/data.bin b/fixtures/data.bin\n",
+                "new file mode 100644\n",
+                "index 0000000000000000000000000000000000000000..{oid}\n",
+                "Binary files /dev/null and b/fixtures/data.bin differ\n",
+            ),
+            oid = oid,
+        );
+        let bin_out = run_script_stdin_in(Some(repo.path()), &["--stdin"], &bin_patch);
+        assert_eq!(
+            bin_out.status.code(),
+            Some(2),
+            "binary record with non-blob dst {label} must exit 2; stdout={}, stderr={}",
+            String::from_utf8_lossy(&bin_out.stdout),
+            String::from_utf8_lossy(&bin_out.stderr)
+        );
+    }
+
+    // 3. Ambiguous short object IDs (both blob+blob and commit+blob collisions) must exit 2.
+    let commit_prefix = &head_commit[..4];
+    let mut commit_colliding_blob = None;
+    for i in 0u64..2_000_000 {
+        let payload = format!("pub const COLLIDE_COMMIT_{i}: usize = {i};\n");
+        if git_sha1_blob_hex(payload.as_bytes()).starts_with(commit_prefix) {
+            commit_colliding_blob = Some(payload);
+            break;
+        }
+    }
+    let commit_colliding_blob = commit_colliding_blob.expect("find blob sharing commit 4-hex");
+    let commit_col_oid = write_git_blob(&repo, commit_colliding_blob.as_bytes());
+    assert!(commit_col_oid.starts_with(commit_prefix));
+
+    let blob_prefix = &main_blob[..4];
+    let mut blob_colliding_blob = None;
+    for i in 0u64..2_000_000 {
+        let payload = format!("pub const COLLIDE_BLOB_{i}: usize = {i};\n");
+        let h = git_sha1_blob_hex(payload.as_bytes());
+        if h.starts_with(blob_prefix) && h != main_blob {
+            blob_colliding_blob = Some(payload);
+            break;
+        }
+    }
+    let blob_colliding_blob = blob_colliding_blob.expect("find blob sharing main_blob 4-hex");
+    let blob_col_oid = write_git_blob(&repo, blob_colliding_blob.as_bytes());
+    assert!(blob_col_oid.starts_with(blob_prefix));
+    assert_ne!(blob_col_oid, main_blob);
+
+    for (label, ambig) in [
+        ("commit+blob-collision", commit_prefix),
+        ("blob+blob-collision", blob_prefix),
+    ] {
+        let ambig_patch = format!(
+            concat!(
+                "diff --git a/src/ambig.rs b/src/ambig.rs\n",
+                "new file mode 100644\n",
+                "index 0000..{ambig}\n",
+                "--- /dev/null\n",
+                "+++ b/src/ambig.rs\n",
+                "@@ -0,0 +1,1 @@\n",
+                "+pub const A: usize = 1;\n",
+            ),
+            ambig = ambig,
+        );
+        let ambig_out = run_script_stdin_in(Some(repo.path()), &["--stdin"], &ambig_patch);
+        assert_eq!(
+            ambig_out.status.code(),
+            Some(2),
+            "ambiguous index hash ({label}: {ambig}) must exit 2; stdout={}, stderr={}",
+            String::from_utf8_lossy(&ambig_out.stdout),
+            String::from_utf8_lossy(&ambig_out.stderr)
+        );
+    }
+
+    // 4. Hex-named branch refs must not fool object lookup:
+    //    - a branch named `deadbee` (with no matching object) does not falsely fail as a commit;
+    //    - a branch matching `src/main.rs`'s 7-char blob prefix does not shadow the real blob.
+    repo.git(&["branch", "deadbee"]);
+    repo.git(&["branch", &main_blob[..7]]);
+    let hex_ref_missing = concat!(
+        "diff --git a/src/standalone.rs b/src/standalone.rs\n",
+        "new file mode 100644\n",
+        "index 0000000..deadbee\n",
+        "--- /dev/null\n",
+        "+++ b/src/standalone.rs\n",
+        "@@ -0,0 +1,1 @@\n",
+        "+pub fn ok() {}\n",
+    );
+    let hex_missing_out = run_script_stdin_in(Some(repo.path()), &["--stdin"], hex_ref_missing);
+    assert_eq!(
+        hex_missing_out.status.code(),
+        Some(0),
+        "hex-named branch without matching object must not block standalone new-file patch; stderr={}",
+        String::from_utf8_lossy(&hex_missing_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&hex_missing_out.stdout).contains("1 non-test src/ lines added")
+    );
+
+    let short_shadowed = format!(
+        concat!(
+            "diff --git a/src/main.rs b/src/main.rs\n",
+            "new file mode 100644\n",
+            "index 0000000..{prefix}\n",
+            "--- /dev/null\n",
+            "+++ b/src/main.rs\n",
+            "@@ -0,0 +1,1 @@\n",
+            "+use std::process::ExitCode;\n",
+        ),
+        prefix = &main_blob[..7],
+    );
+    let shadowed_out = run_script_stdin_in(Some(repo.path()), &["--stdin"], &short_shadowed);
+    assert_eq!(
+        shadowed_out.status.code(),
+        Some(2),
+        "shortened patch must still verify against real blob even with colliding branch name; stdout={}, stderr={}",
+        String::from_utf8_lossy(&shadowed_out.stdout),
+        String::from_utf8_lossy(&shadowed_out.stderr)
+    );
+}
+
+#[test]
+fn stdin_source_only_verification_and_reconstruction_regression() {
+    let repo = TempRepo::new("stdin-source-only");
+    repo.write_file(
+        "src/lib.rs",
+        concat!(
+            "pub fn version() -> &'static str {\n",
+            "    \"0.1.0\"\n",
+            "}\n",
+            "\n",
+            "#[cfg(test)]\n",
+            "mod tests {\n",
+            "    #[test]\n",
+            "    fn smoke_version() {\n",
+            "        assert_eq!(super::version(), \"0.1.0\");\n",
+            "    }\n",
+            "}\n",
+        ),
+    );
+    repo.git(&["add", "src/lib.rs"]);
+    repo.git(&["commit", "-m", "seed src/lib.rs"]);
+
+    let old_blob = String::from_utf8(repo.git(&["rev-parse", "HEAD:src/lib.rs"]).stdout)
+        .expect("UTF-8 old blob")
+        .trim()
+        .to_string();
+
+    // 1. Reviewer's exact unstaged-style probe: insert 400 constants after line 1 WITHOUT
+    //    staging/committing so the destination blob is NOT stored in .git/objects.
+    let mut updated_400 = String::from("pub fn version() -> &'static str {\n");
+    for i in 0..400 {
+        updated_400.push_str(&format!("pub const C{i}: usize = {i};\n"));
+    }
+    updated_400.push_str(concat!(
+        "    \"0.1.0\"\n",
+        "}\n",
+        "\n",
+        "#[cfg(test)]\n",
+        "mod tests {\n",
+        "    #[test]\n",
+        "    fn smoke_version() {\n",
+        "        assert_eq!(super::version(), \"0.1.0\");\n",
+        "    }\n",
+        "}\n",
+    ));
+    repo.write_file("src/lib.rs", &updated_400);
+
+    let unstored_dst_oid = git_sha1_blob_hex(updated_400.as_bytes());
+    let mut chk = Command::new("git");
+    clear_git_repo_env(&mut chk);
+    let chk_out = chk
+        .current_dir(repo.path())
+        .args(["cat-file", "-e", &unstored_dst_oid])
+        .output()
+        .expect("run git cat-file -e");
+    assert!(
+        !chk_out.status.success(),
+        "destination blob must remain unstored for source-only test"
+    );
+
+    for extra_args in [&["--full-index"][..], &[][..]] {
+        let mut args = vec![
+            "-c",
+            "diff.noprefix=false",
+            "diff",
+            "--no-color",
+            "--unified=3",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+        ];
+        args.extend_from_slice(extra_args);
+        args.extend_from_slice(&["HEAD", "--", "src/lib.rs"]);
+        let unstaged = repo.git(&args);
+        let unstaged_str = String::from_utf8_lossy(&unstaged.stdout);
+
+        // Genuine unstaged 400-constant patch fails the cap (exit 1, 400 lines) inside and outside repo.
+        let inside_ok = run_script_stdin_in(Some(repo.path()), &["--stdin"], &unstaged_str);
+        assert_eq!(
+            inside_ok.status.code(),
+            Some(1),
+            "genuine unstaged 400-line patch inside repo must exit 1; stdout={}, stderr={}",
+            String::from_utf8_lossy(&inside_ok.stdout),
+            String::from_utf8_lossy(&inside_ok.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&inside_ok.stderr).contains("400 non-test src/ lines added"),
+            "stderr={}",
+            String::from_utf8_lossy(&inside_ok.stderr)
+        );
+
+        let outside_ok = run_script_stdin(&["--stdin"], &unstaged_str);
+        assert_eq!(
+            outside_ok.status.code(),
+            Some(1),
+            "standalone unstaged 400-line patch outside repo must exit 1; stdout={}, stderr={}",
+            String::from_utf8_lossy(&outside_ok.stdout),
+            String::from_utf8_lossy(&outside_ok.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&outside_ok.stderr).contains("400 non-test src/ lines added"),
+            "stderr={}",
+            String::from_utf8_lossy(&outside_ok.stderr)
+        );
+
+        // Changing only the first context line to `/*` MUST fail closed (exit 2) against the
+        // available source blob instead of exiting 0 with zero lines.
+        let tampered_ctx =
+            unstaged_str.replacen(" pub fn version() -> &'static str {\n", " /*\n", 1);
+        assert_ne!(tampered_ctx, unstaged_str);
+        let tampered_out = run_script_stdin_in(Some(repo.path()), &["--stdin"], &tampered_ctx);
+        assert_eq!(
+            tampered_out.status.code(),
+            Some(2),
+            "tampered context line against available source blob must exit 2; stdout={}, stderr={}",
+            String::from_utf8_lossy(&tampered_out.stdout),
+            String::from_utf8_lossy(&tampered_out.stderr)
+        );
+
+        // Standalone behavior is preserved when neither blob is available (outside repo).
+        let standalone_ctx = run_script_stdin(&["--stdin"], &tampered_ctx);
+        assert_eq!(
+            standalone_ctx.status.code(),
+            Some(0),
+            "outside repo with neither blob available, standalone prefix fallback remains active; stderr={}",
+            String::from_utf8_lossy(&standalone_ctx.stderr)
+        );
+    }
+
+    // 2. Shortened unstaged patch (1 constant instead of 400) retaining the real source and
+    //    unstored destination index header must fail closed (exit 2).
+    let shortened_unstaged = format!(
+        concat!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "index {old_blob}..{unstored_dst_oid} 100644\n",
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -1,4 +1,5 @@\n",
+            " pub fn version() -> &'static str {{\n",
+            "+pub const C0: usize = 0;\n",
+            "     \"0.1.0\"\n",
+            " }}\n",
+            " \n",
+        ),
+        old_blob = old_blob,
+        unstored_dst_oid = unstored_dst_oid,
+    );
+    let shortened_out = run_script_stdin_in(Some(repo.path()), &["--stdin"], &shortened_unstaged);
+    assert_eq!(
+        shortened_out.status.code(),
+        Some(2),
+        "shortened unstaged patch contradicting unstored dst hash must exit 2; stdout={}, stderr={}",
+        String::from_utf8_lossy(&shortened_out.stdout),
+        String::from_utf8_lossy(&shortened_out.stderr)
+    );
+
+    // 3. Tampered removed line and false source EOF on unstaged patch must exit 2.
+    let small_update = concat!(
+        "pub fn version() -> &'static str {\n",
+        "    \"0.2.0\"\n",
+        "}\n",
+        "\n",
+        "#[cfg(test)]\n",
+        "mod tests {\n",
+        "    #[test]\n",
+        "    fn smoke_version() {\n",
+        "        assert_eq!(super::version(), \"0.1.0\");\n",
+        "    }\n",
+        "}\n",
+    );
+    repo.write_file("src/lib.rs", small_update);
+    let small_diff = repo.git(&[
+        "-c",
+        "diff.noprefix=false",
+        "diff",
+        "--no-color",
+        "--full-index",
+        "--unified=3",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "HEAD",
+        "--",
+        "src/lib.rs",
+    ]);
+    let small_str = String::from_utf8_lossy(&small_diff.stdout);
+    let small_ok_in = run_script_stdin_in(Some(repo.path()), &["--stdin"], &small_str);
+    assert_eq!(
+        small_ok_in.status.code(),
+        Some(0),
+        "valid small unstaged diff inside repo must pass; stderr={}",
+        String::from_utf8_lossy(&small_ok_in.stderr)
+    );
+    assert!(String::from_utf8_lossy(&small_ok_in.stdout).contains("1 non-test src/ lines added"));
+
+    let tampered_del = small_str.replacen("-    \"0.1.0\"\n", "-    \"0.9.9\"\n", 1);
+    assert_ne!(tampered_del, small_str);
+    let del_out = run_script_stdin_in(Some(repo.path()), &["--stdin"], &tampered_del);
+    assert_eq!(
+        del_out.status.code(),
+        Some(2),
+        "tampered removed line against source blob must exit 2; stdout={}, stderr={}",
+        String::from_utf8_lossy(&del_out.stdout),
+        String::from_utf8_lossy(&del_out.stderr)
+    );
+
+    let false_src_eof = small_str.replacen(
+        "-    \"0.1.0\"\n",
+        "-    \"0.1.0\"\n\\ No newline at end of file\n",
+        1,
+    );
+    let src_eof_out = run_script_stdin_in(Some(repo.path()), &["--stdin"], &false_src_eof);
+    assert_eq!(
+        src_eof_out.status.code(),
+        Some(2),
+        "false source no-newline marker against source blob must exit 2; stdout={}, stderr={}",
+        String::from_utf8_lossy(&src_eof_out.stdout),
+        String::from_utf8_lossy(&src_eof_out.stderr)
+    );
+
+    // Identical blob specified with different prefix lengths (`old[..7]..old[..8]`) must exit 2.
+    let same_oid_diff_len = format!(
+        concat!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "index {short7}..{short8} 100644\n",
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -1,1 +1,1 @@\n",
+            "-pub fn version() -> &'static str {{\n",
+            "+pub fn version() -> &'static str {{\n",
+        ),
+        short7 = &old_blob[..7],
+        short8 = &old_blob[..8],
+    );
+    let same_oid_out = run_script_stdin_in(Some(repo.path()), &["--stdin"], &same_oid_diff_len);
+    assert_eq!(
+        same_oid_out.status.code(),
+        Some(2),
+        "index old/new resolving to same blob must exit 2; stdout={}, stderr={}",
+        String::from_utf8_lossy(&same_oid_out.stdout),
+        String::from_utf8_lossy(&same_oid_out.stderr)
+    );
+
+    // 4. Unstaged no-newline source file: genuine edit passes; stripping source EOF marker exits 2.
+    repo.git(&["checkout", "--", "src/lib.rs"]);
+    repo.write_file("src/nonl_src.rs", "pub fn a() {}\npub fn b() {}");
+    repo.git(&["add", "src/nonl_src.rs"]);
+    repo.git(&["commit", "-m", "add no-newline source"]);
+    repo.write_file(
+        "src/nonl_src.rs",
+        "pub fn a() {}\npub fn b() {}\npub fn c() {}\n",
+    );
+    let nonl_unstaged = repo.git(&[
+        "-c",
+        "diff.noprefix=false",
+        "diff",
+        "--no-color",
+        "--full-index",
+        "--unified=3",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "HEAD",
+        "--",
+        "src/nonl_src.rs",
+    ]);
+    let nonl_str = String::from_utf8_lossy(&nonl_unstaged.stdout);
+    let nonl_ok = run_script_stdin_in(Some(repo.path()), &["--stdin"], &nonl_str);
+    assert_eq!(
+        nonl_ok.status.code(),
+        Some(0),
+        "genuine unstaged edit to no-newline source blob must pass; stderr={}",
+        String::from_utf8_lossy(&nonl_ok.stderr)
+    );
+    assert!(String::from_utf8_lossy(&nonl_ok.stdout).contains("2 non-test src/ lines added"));
+
+    let stripped_src_eof = nonl_str.replace("\\ No newline at end of file\n", "");
+    assert_ne!(stripped_src_eof, nonl_str);
+    let stripped_out = run_script_stdin_in(Some(repo.path()), &["--stdin"], &stripped_src_eof);
+    assert_eq!(
+        stripped_out.status.code(),
+        Some(2),
+        "missing source no-newline marker against no-newline source blob must exit 2; stdout={}, stderr={}",
+        String::from_utf8_lossy(&stripped_out.stdout),
+        String::from_utf8_lossy(&stripped_out.stderr)
+    );
+
+    // 5. Partial -U0 unstaged diffs reconstruct the full destination from the available source blob:
+    //    - 400 comment-like lines inserted deep inside a multiline raw string -> exit 1 (400 lines);
+    //    - 400 code-like lines inserted deep inside a multiline block comment -> exit 0 (0 lines).
+    let mut raw_base = String::from("pub const DOC: &str = r#\"\n");
+    for i in 0..20 {
+        raw_base.push_str(&format!("header {i}\n"));
+    }
+    let raw_split = raw_base.len();
+    for i in 20..40 {
+        raw_base.push_str(&format!("footer {i}\n"));
+    }
+    raw_base.push_str("\"#;\n");
+
+    let mut cmt_base = String::from("/*\n");
+    for i in 0..20 {
+        cmt_base.push_str(&format!("header {i}\n"));
+    }
+    let cmt_split = cmt_base.len();
+    for i in 20..40 {
+        cmt_base.push_str(&format!("footer {i}\n"));
+    }
+    cmt_base.push_str("*/\npub fn kept() {}\n");
+
+    repo.write_file("src/unstaged_raw.rs", &raw_base);
+    repo.write_file("src/unstaged_cmt.rs", &cmt_base);
+    repo.git(&["add", "src/unstaged_raw.rs", "src/unstaged_cmt.rs"]);
+    repo.git(&[
+        "commit",
+        "-m",
+        "seed multiline raw string and block comment",
+    ]);
+
+    let mut raw_edit = raw_base[..raw_split].to_string();
+    for i in 0..400 {
+        raw_edit.push_str(&format!("// raw line {i}\n"));
+    }
+    raw_edit.push_str(&raw_base[raw_split..]);
+    repo.write_file("src/unstaged_raw.rs", &raw_edit);
+
+    let raw_u0 = repo.git(&[
+        "-c",
+        "diff.noprefix=false",
+        "diff",
+        "--no-color",
+        "--unified=0",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "HEAD",
+        "--",
+        "src/unstaged_raw.rs",
+    ]);
+    let raw_u0_str = String::from_utf8_lossy(&raw_u0.stdout);
+    let raw_u0_in = run_script_stdin_in(Some(repo.path()), &["--stdin"], &raw_u0_str);
+    assert_eq!(
+        raw_u0_in.status.code(),
+        Some(1),
+        "unstaged -U0 diff inside raw string must reconstruct full dst and fail cap; stdout={}, stderr={}",
+        String::from_utf8_lossy(&raw_u0_in.stdout),
+        String::from_utf8_lossy(&raw_u0_in.stderr)
+    );
+    assert!(String::from_utf8_lossy(&raw_u0_in.stderr).contains("400 non-test src/ lines added"));
+
+    // Outside repo, the same partial -U0 diff lacks line 1 and fails closed (exit 2).
+    let raw_u0_out = run_script_stdin(&["--stdin"], &raw_u0_str);
+    assert_eq!(raw_u0_out.status.code(), Some(2));
+
+    let mut cmt_edit = cmt_base[..cmt_split].to_string();
+    for i in 0..400 {
+        cmt_edit.push_str(&format!("pub const COMMENTED_{i}: usize = {i};\n"));
+    }
+    cmt_edit.push_str(&cmt_base[cmt_split..]);
+    repo.write_file("src/unstaged_cmt.rs", &cmt_edit);
+
+    let cmt_u0 = repo.git(&[
+        "-c",
+        "diff.noprefix=false",
+        "diff",
+        "--no-color",
+        "--unified=0",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "HEAD",
+        "--",
+        "src/unstaged_cmt.rs",
+    ]);
+    let cmt_u0_in = run_script_stdin_in(
+        Some(repo.path()),
+        &["--stdin"],
+        &String::from_utf8_lossy(&cmt_u0.stdout),
+    );
+    assert_eq!(
+        cmt_u0_in.status.code(),
+        Some(0),
+        "unstaged -U0 diff inside block comment must reconstruct full dst and count 0; stderr={}",
+        String::from_utf8_lossy(&cmt_u0_in.stderr)
+    );
+    assert!(String::from_utf8_lossy(&cmt_u0_in.stdout).contains("0 non-test src/ lines added"));
+
+    // 6. SHA-256 repository also verifies unstaged source-only patches and catches tampered context.
+    let s256_repo = TempRepo::new_sha256("stdin-source-only-sha256");
+    s256_repo.write_file("src/s256.rs", "pub fn a() {}\npub fn b() {}\n");
+    s256_repo.git(&["add", "src/s256.rs"]);
+    s256_repo.git(&["commit", "-m", "seed sha256"]);
+
+    s256_repo.write_file(
+        "src/s256.rs",
+        "pub fn a() {}\npub const X: usize = 1;\npub const Y: usize = 2;\npub fn b() {}\n",
+    );
+    let s256_diff = s256_repo.git(&[
+        "-c",
+        "diff.noprefix=false",
+        "diff",
+        "--no-color",
+        "--full-index",
+        "--unified=3",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "HEAD",
+        "--",
+        "src/s256.rs",
+    ]);
+    let s256_str = String::from_utf8_lossy(&s256_diff.stdout);
+    let s256_ok = run_script_stdin_in(Some(s256_repo.path()), &["--stdin"], &s256_str);
+    assert_eq!(
+        s256_ok.status.code(),
+        Some(0),
+        "valid SHA-256 unstaged diff must pass; stderr={}",
+        String::from_utf8_lossy(&s256_ok.stderr)
+    );
+    assert!(String::from_utf8_lossy(&s256_ok.stdout).contains("2 non-test src/ lines added"));
+
+    let s256_tampered = s256_str.replacen(" pub fn a() {}\n", " /*\n", 1);
+    let s256_bad = run_script_stdin_in(Some(s256_repo.path()), &["--stdin"], &s256_tampered);
+    assert_eq!(
+        s256_bad.status.code(),
+        Some(2),
+        "tampered SHA-256 unstaged diff must exit 2; stdout={}, stderr={}",
+        String::from_utf8_lossy(&s256_bad.stdout),
+        String::from_utf8_lossy(&s256_bad.stderr)
+    );
+
+    let s256_short = s256_str
+        .replacen("@@ -1,2 +1,4 @@", "@@ -1,2 +1,3 @@", 1)
+        .replacen("+pub const Y: usize = 2;\n", "", 1);
+    let s256_short_out = run_script_stdin_in(Some(s256_repo.path()), &["--stdin"], &s256_short);
+    assert_eq!(
+        s256_short_out.status.code(),
+        Some(2),
+        "shortened SHA-256 unstaged diff contradicting dst hash must exit 2; stdout={}, stderr={}",
+        String::from_utf8_lossy(&s256_short_out.stdout),
+        String::from_utf8_lossy(&s256_short_out.stderr)
     );
 }
