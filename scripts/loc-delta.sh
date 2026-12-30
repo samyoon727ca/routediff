@@ -228,6 +228,8 @@ from typing import Dict, List, Optional, Tuple
 EMPTY_BLOB_SHA1 = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
 EMPTY_BLOB_SHA256 = "473a0f4c3be8a93681a267e3b1e9a7dcda1185436fe141f7749120a303721813"
 HEX_DIGITS = set("0123456789abcdefABCDEF")
+# Rust Reference §2.2 / rustc_lexer::is_whitespace (Unicode Pattern_White_Space).
+RUST_WHITESPACE = frozenset("\t\n\x0b\x0c\r \x85\u200e\u200f\u2028\u2029")
 VALID_GIT_MODES = frozenset({"100644", "100755", "120000", "160000"})
 REGULAR_GIT_MODES = frozenset({"100644", "100755"})
 
@@ -394,7 +396,7 @@ class RustLexer:
 
             if self.raw_hashes is not None:
                 ch = line[i]
-                if not ch.isspace():
+                if ch not in RUST_WHITESPACE:
                     has_code = True
                 if ch == '"':
                     h = self.raw_hashes
@@ -409,7 +411,7 @@ class RustLexer:
 
             if self.in_str:
                 ch = line[i]
-                if not ch.isspace():
+                if ch not in RUST_WHITESPACE:
                     has_code = True
                 if ch == "\\":
                     i += 2 if i + 1 < n else 1
@@ -422,7 +424,7 @@ class RustLexer:
                 continue
 
             ch = line[i]
-            if ch.isspace():
+            if ch in RUST_WHITESPACE:
                 i += 1
                 prev_ident = False
                 continue
@@ -497,7 +499,7 @@ def classify_initial_shebang(lines: List[str], complete: bool) -> str:
     i = 2
     while i < n:
         ch = text[i]
-        if ch.isspace():
+        if ch in RUST_WHITESPACE:
             i += 1
             continue
         if i + 1 < n and ch == "/" and text[i + 1] == "/":
@@ -601,6 +603,9 @@ class FileRecord:
         self.new_after: int = 0
         self.hunk_count: int = 0
         self.last_hunk_kind: Optional[str] = None
+        self.hunk_has_change: bool = False
+        self.src_eof: bool = False
+        self.dst_eof: bool = False
         self.added_lines: List[Tuple[int, bytes]] = []
         self.dst_seen: Dict[int, bytes] = {}
 
@@ -729,7 +734,28 @@ def validate_extended_headers(line_no: int, rec: FileRecord) -> None:
         fail(line_no, f"unsupported special file mode {eff_mode} under counted src/ path")
 
 
+def consume_no_newline_marker(line_no: int, rec: FileRecord) -> None:
+    if rec.last_hunk_kind == "-":
+        if rec.src_eof or rec.old_rem != 0:
+            fail(line_no, "unexpected source no-newline marker before source EOF")
+        rec.src_eof = True
+    elif rec.last_hunk_kind == "+":
+        if rec.dst_eof or rec.new_rem != 0:
+            fail(line_no, "unexpected destination no-newline marker before destination EOF")
+        rec.dst_eof = True
+    elif rec.last_hunk_kind == " ":
+        if rec.src_eof or rec.dst_eof or rec.old_rem != 0 or rec.new_rem != 0:
+            fail(line_no, "unexpected context no-newline marker before EOF")
+        rec.src_eof = True
+        rec.dst_eof = True
+    else:
+        fail(line_no, "unexpected no-newline marker in diff hunk")
+    rec.last_hunk_kind = "\\"
+
+
 def parse_hunk(line_no: int, line: str, rec: FileRecord) -> None:
+    if rec.hunk_count > 0 and not rec.hunk_has_change:
+        fail(line_no, "context-only diff hunk contains no additions or deletions")
     m = RE_HUNK.match(line)
     if not m:
         fail(line_no, f"malformed hunk header: {line}")
@@ -745,6 +771,8 @@ def parse_hunk(line_no: int, line: str, rec: FileRecord) -> None:
         fail(line_no, f"invalid destination start line in hunk header: {line}")
 
     if rec.src_path == "/dev/null":
+        if rec.dst_eof:
+            fail(line_no, f"unexpected hunk after destination no-newline EOF: {line}")
         if old_start != 0 or old_count != 0:
             fail(line_no, f"new file hunk must have -0,0 source range: {line}")
         if new_count == 0 or new_start != rec.new_after + 1:
@@ -755,6 +783,8 @@ def parse_hunk(line_no: int, line: str, rec: FileRecord) -> None:
         rec.old_after = 0
         rec.new_after = new_start + new_count - 1
     elif rec.dst_deleted:
+        if rec.src_eof:
+            fail(line_no, f"unexpected hunk after source no-newline EOF: {line}")
         if new_start != 0 or new_count != 0:
             fail(line_no, f"deleted file hunk must have +0,0 destination range: {line}")
         if old_count == 0 or old_start != rec.old_after + 1:
@@ -773,6 +803,10 @@ def parse_hunk(line_no: int, line: str, rec: FileRecord) -> None:
             fail(line_no, f"inconsistent source/destination hunk offset: {line}")
         if gap_old < 0:
             fail(line_no, f"overlapping or out-of-order hunk header: {line}")
+        if rec.src_eof and (old_count > 0 or gap_old > 0):
+            fail(line_no, f"hunk extends past source no-newline EOF: {line}")
+        if rec.dst_eof and (new_count > 0 or gap_new > 0):
+            fail(line_no, f"hunk extends past destination no-newline EOF: {line}")
         rec.old_after = old_before + old_count
         rec.new_after = new_before + new_count
 
@@ -781,6 +815,7 @@ def parse_hunk(line_no: int, line: str, rec: FileRecord) -> None:
     rec.new_rem = new_count
     rec.dst_line = new_start
     rec.last_hunk_kind = None
+    rec.hunk_has_change = False
 
 
 def match_binary_line(line_no: int, line: str, rec: FileRecord) -> Tuple[str, str]:
@@ -869,6 +904,8 @@ def finish_file(
                 line_no,
                 f"truncated diff hunk (old_rem={rec.old_rem} new_rem={rec.new_rem})",
             )
+        if not rec.hunk_has_change:
+            fail(line_no, "context-only diff hunk contains no additions or deletions")
         if rec.src_path == "/dev/null":
             if rec.new_after == 0:
                 fail(line_no, "new file patch has zero destination lines")
@@ -1372,9 +1409,7 @@ def parse_diff(diff_bytes: bytes, dst_mode: str) -> List[FileRecord]:
         if rec.state == "IN_HUNK":
             if rec.old_rem > 0 or rec.new_rem > 0:
                 if raw_line == b"\\ No newline at end of file":
-                    if rec.last_hunk_kind not in ("+", "-", " "):
-                        fail(line_no, "unexpected no-newline marker in diff hunk")
-                    rec.last_hunk_kind = "\\"
+                    consume_no_newline_marker(line_no, rec)
                     continue
                 if not raw_line:
                     fail(line_no, "unexpected empty line inside diff hunk")
@@ -1383,6 +1418,8 @@ def parse_diff(diff_bytes: bytes, dst_mode: str) -> List[FileRecord]:
                 if prefix == b"+":
                     if rec.dst_deleted:
                         fail(line_no, "unexpected added line in deleted file")
+                    if rec.dst_eof:
+                        fail(line_no, "unexpected added line after destination no-newline EOF")
                     rec.new_rem -= 1
                     if rec.new_rem < 0:
                         fail(line_no, "hunk added-line count exceeded header")
@@ -1391,14 +1428,20 @@ def parse_diff(diff_bytes: bytes, dst_mode: str) -> List[FileRecord]:
                         rec.dst_seen[rec.dst_line] = payload
                     rec.dst_line += 1
                     rec.last_hunk_kind = "+"
+                    rec.hunk_has_change = True
                     continue
                 if prefix == b"-":
+                    if rec.src_eof:
+                        fail(line_no, "unexpected removed line after source no-newline EOF")
                     rec.old_rem -= 1
                     if rec.old_rem < 0:
                         fail(line_no, "hunk removed-line count exceeded header")
                     rec.last_hunk_kind = "-"
+                    rec.hunk_has_change = True
                     continue
                 if prefix == b" ":
+                    if rec.src_eof or rec.dst_eof:
+                        fail(line_no, "unexpected context line after no-newline EOF")
                     rec.old_rem -= 1
                     rec.new_rem -= 1
                     if rec.old_rem < 0 or rec.new_rem < 0:
@@ -1411,9 +1454,7 @@ def parse_diff(diff_bytes: bytes, dst_mode: str) -> List[FileRecord]:
                 fail(line_no, f"unexpected line inside diff hunk: {line}")
 
             if raw_line == b"\\ No newline at end of file":
-                if rec.last_hunk_kind not in ("+", "-", " "):
-                    fail(line_no, "unexpected no-newline marker after diff hunk")
-                rec.last_hunk_kind = "\\"
+                consume_no_newline_marker(line_no, rec)
                 continue
             if line.startswith("@@ "):
                 parse_hunk(line_no, line, rec)
@@ -1464,11 +1505,22 @@ def load_destination_bytes(dst_mode: str, dst_rev: str, repo_root: str, dst_path
     raise RuntimeError(f"unsupported destination mode: {dst_mode}")
 
 
-def verify_and_lex_lines(rec: FileRecord, dst_lines: List[bytes], source_desc: str) -> int:
+def verify_and_lex_lines(rec: FileRecord, dst_bytes: bytes, source_desc: str) -> int:
+    dst_lines = split_git_lines(dst_bytes)
     if rec.new_after > len(dst_lines):
         raise RuntimeError(
             f"hunk destination end {rec.new_after} out of range for {source_desc} ({len(dst_lines)} lines)"
         )
+    if rec.dst_eof:
+        if rec.new_after != len(dst_lines):
+            raise RuntimeError(
+                f"no-newline EOF marker at destination line {rec.new_after} does not match "
+                f"{source_desc} length ({len(dst_lines)} lines)"
+            )
+        if not dst_bytes or dst_bytes.endswith(b"\n"):
+            raise RuntimeError(
+                f"no-newline EOF marker contradicts trailing newline in {source_desc}"
+            )
     for lineno, expected in rec.dst_seen.items():
         if lineno < 1 or lineno > len(dst_lines):
             raise RuntimeError(
@@ -1514,7 +1566,7 @@ def count_stdin_record(rec: FileRecord) -> int:
         if blob is not None:
             return verify_and_lex_lines(
                 rec,
-                split_git_lines(blob),
+                blob,
                 f"{rec.dst_path} (blob {rec.index_new})",
             )
 
@@ -1534,7 +1586,7 @@ def count_stdin_record(rec: FileRecord) -> int:
 def count_record_in_full_file(rec: FileRecord, dst_mode: str, dst_rev: str, repo_root: str) -> int:
     assert rec.dst_path is not None
     data = load_destination_bytes(dst_mode, dst_rev, repo_root, rec.dst_path)
-    return verify_and_lex_lines(rec, split_git_lines(data), rec.dst_path)
+    return verify_and_lex_lines(rec, data, rec.dst_path)
 
 
 def main() -> int:

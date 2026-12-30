@@ -1840,3 +1840,724 @@ fn temp_repo_isolates_from_inherited_git_repo_env_vars() {
     );
     assert!(!caller.path().join("src/isolated.rs").exists());
 }
+
+#[test]
+fn rust_pattern_whitespace_shebang_and_inner_attribute_regression() {
+    // 1. Both U+200E (LRM) and U+200F (RLM) are Rust Pattern_White_Space:
+    //    `#!/*a*/\u{200e}[doc = r#"` and `#!/*a*/\u{200f}[doc = r#"` (as well as
+    //    `#!\u{200e}[doc = r#"` and `#!\u{200f}[doc = r#"`) start inner attributes,
+    //    not shebangs, so the multiline raw string containing `/*` is closed by `"#]`
+    //    and all 403 lines (3 attribute lines + 400 constants) are counted.
+    for (label, header) in [
+        ("u200e-after-comment", "#!/*a*/\u{200e}[doc = r#\"\n"),
+        ("u200f-after-comment", "#!/*a*/\u{200f}[doc = r#\"\n"),
+        ("u200e-direct", "#!\u{200e}[doc = r#\"\n"),
+        ("u200f-direct", "#!\u{200f}[doc = r#\"\n"),
+    ] {
+        let mut src = String::from(header);
+        src.push_str("/*\n\"#]\n");
+        for i in 0..400 {
+            src.push_str(&format!("pub const C{i}: usize = {i};\n"));
+        }
+
+        let repo = TempRepo::new(label);
+        repo.write_file("src/bidi_attr.rs", &src);
+
+        // Worktree (untracked) full-destination path must fail with 403 counted lines.
+        let wt_out = run_script(repo.path(), &["HEAD"]);
+        assert_eq!(
+            wt_out.status.code(),
+            Some(1),
+            "{label} worktree path must fail cap; stdout={}, stderr={}",
+            String::from_utf8_lossy(&wt_out.stdout),
+            String::from_utf8_lossy(&wt_out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&wt_out.stderr).contains("403 non-test src/ lines added"),
+            "{label} worktree stderr={}",
+            String::from_utf8_lossy(&wt_out.stderr)
+        );
+
+        // Committed revision full-destination path must fail with 403 counted lines.
+        repo.git(&["add", "src/bidi_attr.rs"]);
+        repo.git(&["commit", "-m", "bidi whitespace inner attribute"]);
+        let rev_out = run_script(repo.path(), &["HEAD~1", "HEAD"]);
+        assert_eq!(
+            rev_out.status.code(),
+            Some(1),
+            "{label} revision path must fail cap; stdout={}, stderr={}",
+            String::from_utf8_lossy(&rev_out.stdout),
+            String::from_utf8_lossy(&rev_out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&rev_out.stderr).contains("403 non-test src/ lines added"),
+            "{label} revision stderr={}",
+            String::from_utf8_lossy(&rev_out.stderr)
+        );
+
+        // --stdin path must also fail with 403 counted lines.
+        let mut stdin_diff = String::from(
+            "diff --git a/src/bidi_attr.rs b/src/bidi_attr.rs\nnew file mode 100644\nindex 0000000..1234567\n--- /dev/null\n+++ b/src/bidi_attr.rs\n@@ -0,0 +1,403 @@\n",
+        );
+        for line in src.lines() {
+            stdin_diff.push('+');
+            stdin_diff.push_str(line);
+            stdin_diff.push('\n');
+        }
+        let stdin_out = run_script_stdin(&["--stdin"], &stdin_diff);
+        assert_eq!(
+            stdin_out.status.code(),
+            Some(1),
+            "{label} stdin path must fail cap; stdout={}, stderr={}",
+            String::from_utf8_lossy(&stdin_out.stdout),
+            String::from_utf8_lossy(&stdin_out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&stdin_out.stderr).contains("403 non-test src/ lines added"),
+            "{label} stdin stderr={}",
+            String::from_utf8_lossy(&stdin_out.stderr)
+        );
+    }
+
+    // 2. U+200E / U+200F also act as Rust whitespace inside RustLexer (blank lines and
+    //    token separation before raw strings).
+    let ws_repo = TempRepo::new("bidi-lexer-ws");
+    ws_repo.write_file(
+        "src/bidi_ws.rs",
+        concat!(
+            "\u{200e}\n",
+            "  \u{200f}  \n",
+            "pub\u{200e}const\u{200f}S: &str = r#\"/*\"#;\n",
+            "pub const AFTER: usize = 1;\n",
+        ),
+    );
+    ws_repo.git(&["add", "src/bidi_ws.rs"]);
+    ws_repo.git(&["commit", "-m", "bidi whitespace in lexer"]);
+    let ws_out = run_script(ws_repo.path(), &["HEAD~1", "HEAD"]);
+    assert_eq!(
+        ws_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&ws_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&ws_out.stdout).contains("2 non-test src/ lines added"),
+        "stdout={}",
+        String::from_utf8_lossy(&ws_out.stdout)
+    );
+
+    // 3. Control test: U+00A0 (NO-BREAK SPACE) is NOT in Rust's Pattern_White_Space,
+    //    so `#!\u{00a0}[doc = r#"` and `#!/*a*/\u{00a0}[doc = r#"` are treated as shebangs
+    //    per rustc_lexer (line 1 is stripped and does not open a raw string or count as code).
+    for (label, header) in [
+        ("nbsp-direct", "#!\u{00a0}[doc = r#\"\n"),
+        ("nbsp-after-comment", "#!/*a*/\u{00a0}[doc = r#\"\n"),
+    ] {
+        let small_repo = TempRepo::new(&format!("{label}-small"));
+        small_repo.write_file(
+            "src/nbsp_small.rs",
+            &format!("{header}pub const ONLY: usize = 1;\n"),
+        );
+        small_repo.git(&["add", "src/nbsp_small.rs"]);
+        small_repo.git(&["commit", "-m", "nbsp shebang small"]);
+        let small_out = run_script(small_repo.path(), &["HEAD~1", "HEAD"]);
+        assert_eq!(
+            small_out.status.code(),
+            Some(0),
+            "{label} small control must pass; stderr={}",
+            String::from_utf8_lossy(&small_out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&small_out.stdout).contains("1 non-test src/ lines added"),
+            "{label} small stdout={}",
+            String::from_utf8_lossy(&small_out.stdout)
+        );
+
+        let mut big = String::from(header);
+        for i in 0..400 {
+            big.push_str(&format!("pub const N{i}: usize = {i};\n"));
+        }
+        let big_repo = TempRepo::new(&format!("{label}-400"));
+        big_repo.write_file("src/nbsp_big.rs", &big);
+        big_repo.git(&["add", "src/nbsp_big.rs"]);
+        big_repo.git(&["commit", "-m", "nbsp shebang 400"]);
+        let big_out = run_script(big_repo.path(), &["HEAD~1", "HEAD"]);
+        assert_eq!(
+            big_out.status.code(),
+            Some(1),
+            "{label} 400-const control must fail cap; stdout={}, stderr={}",
+            String::from_utf8_lossy(&big_out.stdout),
+            String::from_utf8_lossy(&big_out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&big_out.stderr).contains("400 non-test src/ lines added"),
+            "{label} 400 stderr={}",
+            String::from_utf8_lossy(&big_out.stderr)
+        );
+
+        let mut stdin_diff = String::from(
+            "diff --git a/src/nbsp_big.rs b/src/nbsp_big.rs\nnew file mode 100644\nindex 0000000..1234567\n--- /dev/null\n+++ b/src/nbsp_big.rs\n@@ -0,0 +1,401 @@\n",
+        );
+        for line in big.lines() {
+            stdin_diff.push('+');
+            stdin_diff.push_str(line);
+            stdin_diff.push('\n');
+        }
+        let stdin_out = run_script_stdin(&["--stdin"], &stdin_diff);
+        assert_eq!(
+            stdin_out.status.code(),
+            Some(1),
+            "{label} stdin 400 control must fail cap; stdout={}, stderr={}",
+            String::from_utf8_lossy(&stdin_out.stdout),
+            String::from_utf8_lossy(&stdin_out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&stdin_out.stderr).contains("400 non-test src/ lines added"),
+            "{label} stdin stderr={}",
+            String::from_utf8_lossy(&stdin_out.stderr)
+        );
+    }
+}
+
+#[test]
+fn rejects_context_only_hunks_and_post_eof_no_newline_lines() {
+    let malformed_cases = [
+        // Reviewer's exact probe: context-only hunk at EOF with differing index hashes.
+        concat!(
+            "diff --git a/src/a.rs b/src/a.rs\n",
+            "index 1111111..2222222 100644\n",
+            "--- a/src/a.rs\n",
+            "+++ b/src/a.rs\n",
+            "@@ -1 +1 @@\n",
+            " pub fn unchanged() {}\n",
+        ),
+        // Context-only hunk without index header at EOF.
+        concat!(
+            "diff --git a/src/a.rs b/src/a.rs\n",
+            "--- a/src/a.rs\n",
+            "+++ b/src/a.rs\n",
+            "@@ -1 +1 @@\n",
+            " pub fn unchanged() {}\n",
+        ),
+        // Context-only hunk with no-newline marker at EOF.
+        concat!(
+            "diff --git a/src/a.rs b/src/a.rs\n",
+            "index 1111111..2222222 100644\n",
+            "--- a/src/a.rs\n",
+            "+++ b/src/a.rs\n",
+            "@@ -1 +1 @@\n",
+            " pub fn unchanged() {}\n",
+            "\\ No newline at end of file\n",
+        ),
+        // Context-only hunk followed by another hunk.
+        concat!(
+            "diff --git a/src/a.rs b/src/a.rs\n",
+            "index 1111111..2222222 100644\n",
+            "--- a/src/a.rs\n",
+            "+++ b/src/a.rs\n",
+            "@@ -1 +1 @@\n",
+            " pub fn unchanged() {}\n",
+            "@@ -2,0 +2,1 @@\n",
+            "+pub fn added() {}\n",
+        ),
+        // Valid hunk followed by a context-only hunk.
+        concat!(
+            "diff --git a/src/a.rs b/src/a.rs\n",
+            "index 1111111..2222222 100644\n",
+            "--- a/src/a.rs\n",
+            "+++ b/src/a.rs\n",
+            "@@ -1,1 +1,2 @@\n",
+            " pub fn a() {}\n",
+            "+pub fn b() {}\n",
+            "@@ -5 +6 @@\n",
+            " pub fn unchanged() {}\n",
+        ),
+        // Context-only hunk followed by another diff --git file.
+        concat!(
+            "diff --git a/src/a.rs b/src/a.rs\n",
+            "index 1111111..2222222 100644\n",
+            "--- a/src/a.rs\n",
+            "+++ b/src/a.rs\n",
+            "@@ -1 +1 @@\n",
+            " pub fn unchanged() {}\n",
+            "diff --git a/src/b.rs b/src/b.rs\n",
+            "new file mode 100644\n",
+            "index 0000000..1234567\n",
+            "--- /dev/null\n",
+            "+++ b/src/b.rs\n",
+            "@@ -0,0 +1,1 @@\n",
+            "+pub fn b() {}\n",
+        ),
+        // Context-only hunk on an excluded path must still fail closed.
+        concat!(
+            "diff --git a/docs/a.md b/docs/a.md\n",
+            "index 1111111..2222222 100644\n",
+            "--- a/docs/a.md\n",
+            "+++ b/docs/a.md\n",
+            "@@ -1 +1 @@\n",
+            " unchanged doc\n",
+        ),
+        // No-newline after + followed by more + lines in the same hunk (new file).
+        concat!(
+            "diff --git a/src/a.rs b/src/a.rs\n",
+            "new file mode 100644\n",
+            "index 0000000..1234567\n",
+            "--- /dev/null\n",
+            "+++ b/src/a.rs\n",
+            "@@ -0,0 +1,2 @@\n",
+            "+pub fn a() {}\n",
+            "\\ No newline at end of file\n",
+            "+pub fn b() {}\n",
+        ),
+        // No-newline after + followed by more + lines in the same hunk (modified file).
+        concat!(
+            "diff --git a/src/a.rs b/src/a.rs\n",
+            "index 1111111..2222222 100644\n",
+            "--- a/src/a.rs\n",
+            "+++ b/src/a.rs\n",
+            "@@ -1,1 +1,2 @@\n",
+            "-pub fn old() {}\n",
+            "+pub fn a() {}\n",
+            "\\ No newline at end of file\n",
+            "+pub fn b() {}\n",
+        ),
+        // No-newline after + followed by another hunk with + lines (new file).
+        concat!(
+            "diff --git a/src/a.rs b/src/a.rs\n",
+            "new file mode 100644\n",
+            "index 0000000..1234567\n",
+            "--- /dev/null\n",
+            "+++ b/src/a.rs\n",
+            "@@ -0,0 +1,1 @@\n",
+            "+pub fn a() {}\n",
+            "\\ No newline at end of file\n",
+            "@@ -0,0 +2,1 @@\n",
+            "+pub fn b() {}\n",
+        ),
+        // No-newline after + followed by another hunk with + lines (modified file, adjacent).
+        concat!(
+            "diff --git a/src/a.rs b/src/a.rs\n",
+            "index 1111111..2222222 100644\n",
+            "--- a/src/a.rs\n",
+            "+++ b/src/a.rs\n",
+            "@@ -1 +1 @@\n",
+            "-pub fn a() {}\n",
+            "+pub fn b() {}\n",
+            "\\ No newline at end of file\n",
+            "@@ -1,0 +2,1 @@\n",
+            "+pub fn c() {}\n",
+        ),
+        // No-newline after + followed by another hunk with gap (modified file).
+        concat!(
+            "diff --git a/src/a.rs b/src/a.rs\n",
+            "index 1111111..2222222 100644\n",
+            "--- a/src/a.rs\n",
+            "+++ b/src/a.rs\n",
+            "@@ -1 +1 @@\n",
+            "-pub fn a() {}\n",
+            "+pub fn b() {}\n",
+            "\\ No newline at end of file\n",
+            "@@ -3,1 +3,1 @@\n",
+            "-pub fn c() {}\n",
+            "+pub fn d() {}\n",
+        ),
+        // No-newline after + followed by context line in same hunk.
+        concat!(
+            "diff --git a/src/a.rs b/src/a.rs\n",
+            "index 1111111..2222222 100644\n",
+            "--- a/src/a.rs\n",
+            "+++ b/src/a.rs\n",
+            "@@ -1,2 +1,2 @@\n",
+            "-pub fn old() {}\n",
+            "+pub fn new() {}\n",
+            "\\ No newline at end of file\n",
+            " pub fn tail() {}\n",
+        ),
+        // No-newline after - followed by more - lines in same hunk (deleted file).
+        concat!(
+            "diff --git a/src/del.rs b/src/del.rs\n",
+            "deleted file mode 100644\n",
+            "index 1234567..0000000\n",
+            "--- a/src/del.rs\n",
+            "+++ /dev/null\n",
+            "@@ -1,2 +0,0 @@\n",
+            "-pub fn a() {}\n",
+            "\\ No newline at end of file\n",
+            "-pub fn b() {}\n",
+        ),
+        // No-newline after - followed by more - lines in same hunk (modified file).
+        concat!(
+            "diff --git a/src/a.rs b/src/a.rs\n",
+            "index 1111111..2222222 100644\n",
+            "--- a/src/a.rs\n",
+            "+++ b/src/a.rs\n",
+            "@@ -1,2 +1,1 @@\n",
+            "-pub fn a() {}\n",
+            "\\ No newline at end of file\n",
+            "-pub fn b() {}\n",
+            "+pub fn c() {}\n",
+        ),
+        // No-newline after - followed by context line in same hunk.
+        concat!(
+            "diff --git a/src/a.rs b/src/a.rs\n",
+            "index 1111111..2222222 100644\n",
+            "--- a/src/a.rs\n",
+            "+++ b/src/a.rs\n",
+            "@@ -1,2 +1,2 @@\n",
+            "-pub fn a() {}\n",
+            "\\ No newline at end of file\n",
+            "+pub fn b() {}\n",
+            " pub fn tail() {}\n",
+        ),
+        // No-newline after - followed by another hunk consuming source lines (deleted file).
+        concat!(
+            "diff --git a/src/del.rs b/src/del.rs\n",
+            "deleted file mode 100644\n",
+            "index 1234567..0000000\n",
+            "--- a/src/del.rs\n",
+            "+++ /dev/null\n",
+            "@@ -1,1 +0,0 @@\n",
+            "-pub fn a() {}\n",
+            "\\ No newline at end of file\n",
+            "@@ -2,1 +0,0 @@\n",
+            "-pub fn b() {}\n",
+        ),
+        // No-newline after - followed by another hunk consuming source lines (modified file).
+        concat!(
+            "diff --git a/src/a.rs b/src/a.rs\n",
+            "index 1111111..2222222 100644\n",
+            "--- a/src/a.rs\n",
+            "+++ b/src/a.rs\n",
+            "@@ -1 +1 @@\n",
+            "-pub fn a() {}\n",
+            "\\ No newline at end of file\n",
+            "+pub fn a() {}\n",
+            "@@ -2,1 +2,1 @@\n",
+            "-pub fn b() {}\n",
+            "+pub fn c() {}\n",
+        ),
+        // No-newline after - followed by another hunk skipping source lines (gap > 0).
+        concat!(
+            "diff --git a/src/a.rs b/src/a.rs\n",
+            "index 1111111..2222222 100644\n",
+            "--- a/src/a.rs\n",
+            "+++ b/src/a.rs\n",
+            "@@ -1 +1 @@\n",
+            "-pub fn a() {}\n",
+            "\\ No newline at end of file\n",
+            "+pub fn a() {}\n",
+            "@@ -2,0 +3,1 @@\n",
+            "+pub fn b() {}\n",
+        ),
+        // No-newline after context line followed by more lines in same hunk.
+        concat!(
+            "diff --git a/src/a.rs b/src/a.rs\n",
+            "index 1111111..2222222 100644\n",
+            "--- a/src/a.rs\n",
+            "+++ b/src/a.rs\n",
+            "@@ -1,3 +1,3 @@\n",
+            "-pub fn old() {}\n",
+            "+pub fn new() {}\n",
+            " pub fn mid() {}\n",
+            "\\ No newline at end of file\n",
+            " pub fn tail() {}\n",
+        ),
+        // No-newline after context line followed by + line in same hunk.
+        concat!(
+            "diff --git a/src/a.rs b/src/a.rs\n",
+            "index 1111111..2222222 100644\n",
+            "--- a/src/a.rs\n",
+            "+++ b/src/a.rs\n",
+            "@@ -1,2 +1,3 @@\n",
+            "-pub fn old() {}\n",
+            "+pub fn new() {}\n",
+            " pub fn mid() {}\n",
+            "\\ No newline at end of file\n",
+            "+pub fn extra() {}\n",
+        ),
+        // No-newline after context line followed by another hunk.
+        concat!(
+            "diff --git a/src/a.rs b/src/a.rs\n",
+            "index 1111111..2222222 100644\n",
+            "--- a/src/a.rs\n",
+            "+++ b/src/a.rs\n",
+            "@@ -1,2 +1,2 @@\n",
+            "-pub fn old() {}\n",
+            "+pub fn new() {}\n",
+            " pub fn last() {}\n",
+            "\\ No newline at end of file\n",
+            "@@ -3,1 +3,1 @@\n",
+            "-pub fn ghost() {}\n",
+            "+pub fn ghost2() {}\n",
+        ),
+        // Consecutive duplicate no-newline markers (after +, after -, after context).
+        concat!(
+            "diff --git a/src/a.rs b/src/a.rs\n",
+            "new file mode 100644\n",
+            "index 0000000..1234567\n",
+            "--- /dev/null\n",
+            "+++ b/src/a.rs\n",
+            "@@ -0,0 +1,1 @@\n",
+            "+pub fn a() {}\n",
+            "\\ No newline at end of file\n",
+            "\\ No newline at end of file\n",
+        ),
+        concat!(
+            "diff --git a/src/a.rs b/src/a.rs\n",
+            "index 1111111..2222222 100644\n",
+            "--- a/src/a.rs\n",
+            "+++ b/src/a.rs\n",
+            "@@ -1 +1 @@\n",
+            "-pub fn a() {}\n",
+            "\\ No newline at end of file\n",
+            "\\ No newline at end of file\n",
+            "+pub fn a() {}\n",
+        ),
+        concat!(
+            "diff --git a/src/a.rs b/src/a.rs\n",
+            "index 1111111..2222222 100644\n",
+            "--- a/src/a.rs\n",
+            "+++ b/src/a.rs\n",
+            "@@ -1,2 +1,2 @@\n",
+            "-pub fn old() {}\n",
+            "+pub fn new() {}\n",
+            " pub fn last() {}\n",
+            "\\ No newline at end of file\n",
+            "\\ No newline at end of file\n",
+        ),
+        // No-newline marker immediately after hunk header.
+        concat!(
+            "diff --git a/src/a.rs b/src/a.rs\n",
+            "new file mode 100644\n",
+            "index 0000000..1234567\n",
+            "--- /dev/null\n",
+            "+++ b/src/a.rs\n",
+            "@@ -0,0 +1,1 @@\n",
+            "\\ No newline at end of file\n",
+            "+pub fn a() {}\n",
+        ),
+    ];
+
+    for (idx, bad) in malformed_cases.iter().enumerate() {
+        let out = run_script_stdin(&["--stdin"], bad);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "malformed context/EOF case {idx} must exit 2; stdout={}, stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // Valid no-newline cases must pass with exact line counts.
+    let valid_cases: &[(&str, usize, &str)] = &[
+        (
+            "add-trailing-newline",
+            1,
+            concat!(
+                "diff --git a/src/a.rs b/src/a.rs\n",
+                "index 1111111..2222222 100644\n",
+                "--- a/src/a.rs\n",
+                "+++ b/src/a.rs\n",
+                "@@ -1 +1 @@\n",
+                "-pub fn a() {}\n",
+                "\\ No newline at end of file\n",
+                "+pub fn a() {}\n",
+            ),
+        ),
+        (
+            "append-after-no-newline",
+            2,
+            concat!(
+                "diff --git a/src/a.rs b/src/a.rs\n",
+                "index 1111111..2222222 100644\n",
+                "--- a/src/a.rs\n",
+                "+++ b/src/a.rs\n",
+                "@@ -1 +1,2 @@\n",
+                "-pub fn a() {}\n",
+                "\\ No newline at end of file\n",
+                "+pub fn a() {}\n",
+                "+pub fn b() {}\n",
+            ),
+        ),
+        (
+            "both-sides-no-newline",
+            1,
+            concat!(
+                "diff --git a/src/a.rs b/src/a.rs\n",
+                "index 1111111..2222222 100644\n",
+                "--- a/src/a.rs\n",
+                "+++ b/src/a.rs\n",
+                "@@ -1 +1 @@\n",
+                "-pub fn a() {}\n",
+                "\\ No newline at end of file\n",
+                "+pub fn b() {}\n",
+                "\\ No newline at end of file\n",
+            ),
+        ),
+        (
+            "trailing-context-no-newline-with-change",
+            1,
+            concat!(
+                "diff --git a/src/a.rs b/src/a.rs\n",
+                "index 1111111..2222222 100644\n",
+                "--- a/src/a.rs\n",
+                "+++ b/src/a.rs\n",
+                "@@ -1,2 +1,2 @@\n",
+                "-pub fn old() {}\n",
+                "+pub fn new() {}\n",
+                " pub fn last() {}\n",
+                "\\ No newline at end of file\n",
+            ),
+        ),
+        (
+            "new-file-no-newline",
+            2,
+            concat!(
+                "diff --git a/src/a.rs b/src/a.rs\n",
+                "new file mode 100644\n",
+                "index 0000000..1234567\n",
+                "--- /dev/null\n",
+                "+++ b/src/a.rs\n",
+                "@@ -0,0 +1,2 @@\n",
+                "+pub fn a() {}\n",
+                "+pub fn b() {}\n",
+                "\\ No newline at end of file\n",
+            ),
+        ),
+        (
+            "deleted-file-no-newline",
+            0,
+            concat!(
+                "diff --git a/src/del.rs b/src/del.rs\n",
+                "deleted file mode 100644\n",
+                "index 1234567..0000000\n",
+                "--- a/src/del.rs\n",
+                "+++ /dev/null\n",
+                "@@ -1,1 +0,0 @@\n",
+                "-pub fn gone() {}\n",
+                "\\ No newline at end of file\n",
+            ),
+        ),
+    ];
+
+    for (label, expected_count, patch) in valid_cases {
+        let out = run_script_stdin(&["--stdin"], patch);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "valid no-newline case {label} must pass; stdout={}, stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let expected_msg = format!("{expected_count} non-test src/ lines added");
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains(&expected_msg),
+            "case {label} expected '{expected_msg}', got stdout={}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+
+    // Verify full-destination verification of dst_eof against real repository blobs:
+    // 1) genuine file without trailing newline succeeds in worktree and revision modes;
+    // 2) tampered --stdin diff falsely adding `\ No newline at end of file` mid-file or
+    //    on a newline-terminated blob fails closed with exit 2.
+    let repo = TempRepo::new("no-newline-blob-verify");
+    repo.write_file("src/nonl.rs", "pub fn a() {}\npub fn b() {}");
+    let wt_nonl = run_script(repo.path(), &["HEAD"]);
+    assert_eq!(
+        wt_nonl.status.code(),
+        Some(0),
+        "worktree file without trailing newline must pass; stderr={}",
+        String::from_utf8_lossy(&wt_nonl.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&wt_nonl.stdout).contains("2 non-test src/ lines added"),
+        "stdout={}",
+        String::from_utf8_lossy(&wt_nonl.stdout)
+    );
+    repo.git(&["add", "src/nonl.rs"]);
+    repo.git(&["commit", "-m", "add file without trailing newline"]);
+    let rev_nonl = run_script(repo.path(), &["HEAD~1", "HEAD"]);
+    assert_eq!(
+        rev_nonl.status.code(),
+        Some(0),
+        "committed file without trailing newline must pass; stderr={}",
+        String::from_utf8_lossy(&rev_nonl.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&rev_nonl.stdout).contains("2 non-test src/ lines added"),
+        "stdout={}",
+        String::from_utf8_lossy(&rev_nonl.stdout)
+    );
+
+    // Seed a 3-line newline-terminated file, then modify line 2 (mid-file) and line 3 (EOF).
+    repo.write_file(
+        "src/multi.rs",
+        "pub fn l1() {}\npub fn l2() {}\npub fn l3() {}\n",
+    );
+    repo.git(&["add", "src/multi.rs"]);
+    repo.git(&["commit", "-m", "seed multi.rs"]);
+
+    repo.write_file(
+        "src/multi.rs",
+        "pub fn l1() {}\npub fn l2_mod() {}\npub fn l3() {}\n",
+    );
+    repo.git(&["add", "src/multi.rs"]);
+    repo.git(&["commit", "-m", "modify line 2"]);
+    let mid_diff = repo.git(&[
+        "-c",
+        "diff.noprefix=false",
+        "diff",
+        "--no-color",
+        "--full-index",
+        "--unified=0",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "HEAD~1",
+        "HEAD",
+    ]);
+    let mid_tampered = format!(
+        "{}\\ No newline at end of file\n",
+        String::from_utf8_lossy(&mid_diff.stdout)
+    );
+    let mid_out = run_script_stdin_in(Some(repo.path()), &["--stdin"], &mid_tampered);
+    assert_eq!(
+        mid_out.status.code(),
+        Some(2),
+        "false no-newline marker before blob EOF must exit 2; stdout={}, stderr={}",
+        String::from_utf8_lossy(&mid_out.stdout),
+        String::from_utf8_lossy(&mid_out.stderr)
+    );
+
+    repo.write_file(
+        "src/multi.rs",
+        "pub fn l1() {}\npub fn l2_mod() {}\npub fn l3_mod() {}\n",
+    );
+    repo.git(&["add", "src/multi.rs"]);
+    repo.git(&["commit", "-m", "modify line 3"]);
+    let end_diff = repo.git(&[
+        "-c",
+        "diff.noprefix=false",
+        "diff",
+        "--no-color",
+        "--full-index",
+        "--unified=0",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "HEAD~1",
+        "HEAD",
+    ]);
+    let end_tampered = format!(
+        "{}\\ No newline at end of file\n",
+        String::from_utf8_lossy(&end_diff.stdout)
+    );
+    let end_out = run_script_stdin_in(Some(repo.path()), &["--stdin"], &end_tampered);
+    assert_eq!(
+        end_out.status.code(),
+        Some(2),
+        "false no-newline marker on newline-terminated blob must exit 2; stdout={}, stderr={}",
+        String::from_utf8_lossy(&end_out.stdout),
+        String::from_utf8_lossy(&end_out.stderr)
+    );
+}
