@@ -5002,6 +5002,7 @@ fn stdin_verifies_newline_terminated_modifications_with_neither_blob_stored() {
             "diff.noprefix=false",
             "diff",
             "--no-color",
+            "--abbrev=7",
             "--unified=3",
             "--src-prefix=a/",
             "--dst-prefix=b/",
@@ -5371,7 +5372,7 @@ fn stdin_verifies_newline_terminated_modifications_with_neither_blob_stored() {
         gen_repo.write_file("src/nonl_both.rs", &dst_no_nl);
         for (idx_mode, extra_args) in [
             ("full-index", vec!["--full-index"]),
-            ("abbreviated-index", vec![]),
+            ("abbreviated-index", vec!["--abbrev=7"]),
         ] {
             let mut diff_args = vec!["-c", "diff.noprefix=false", "diff", "--no-color"];
             diff_args.extend(extra_args.iter().copied());
@@ -5449,7 +5450,7 @@ fn stdin_verifies_newline_terminated_modifications_with_neither_blob_stored() {
         gen_repo.write_file("src/nonl_both.rs", &dst_with_nl);
         for (idx_mode, extra_args) in [
             ("full-index", vec!["--full-index"]),
-            ("abbreviated-index", vec![]),
+            ("abbreviated-index", vec!["--abbrev=7"]),
         ] {
             let mut diff_args = vec!["-c", "diff.noprefix=false", "diff", "--no-color"];
             diff_args.extend(extra_args.iter().copied());
@@ -5480,7 +5481,7 @@ fn stdin_verifies_newline_terminated_modifications_with_neither_blob_stored() {
         gen_repo.write_file("src/mod400.rs", &dst_no_nl);
         for (idx_mode, extra_args) in [
             ("full-index", vec!["--full-index"]),
-            ("abbreviated-index", vec![]),
+            ("abbreviated-index", vec!["--abbrev=7"]),
         ] {
             let mut diff_args = vec!["-c", "diff.noprefix=false", "diff", "--no-color"];
             diff_args.extend(extra_args.iter().copied());
@@ -5563,7 +5564,7 @@ fn stdin_verifies_newline_terminated_modifications_with_neither_blob_stored() {
 
         for (idx_mode, cfg_args, diff_flag) in [
             ("full-index", vec![], Some("--full-index")),
-            ("abbreviated-index", vec![], None),
+            ("abbreviated-index", vec![], Some("--abbrev=7")),
             ("abbrev5-index", vec!["-c", "core.abbrev=5"], None),
         ] {
             gen_repo.write_file("src/partial.rs", &long_edit);
@@ -5683,4 +5684,544 @@ fn stdin_verifies_newline_terminated_modifications_with_neither_blob_stored() {
             );
         }
     }
+}
+
+#[test]
+fn stdin_bounds_eof_prefix_verification_on_large_partial_patches() {
+    let mut base_long = String::from("// header\n");
+    for i in 0..20 {
+        base_long.push_str(&format!("pub fn tail_{i}() -> usize {{ {i} }}\n"));
+    }
+
+    // 80-byte comment lines matching the reviewer's quadratic-runtime probe.
+    let make_comment_block = |count: usize| -> String {
+        let mut s = String::with_capacity(count * 81);
+        for i in 0..count {
+            let line = format!("// comment {i:05} {:x<63}\n", "");
+            assert_eq!(line.len(), 81);
+            s.push_str(&line);
+        }
+        s
+    };
+
+    let comments_8000 = make_comment_block(8_000);
+    let large_insert_dst = format!(
+        "// header\n{comments_8000}{}",
+        &base_long["// header\n".len()..]
+    );
+    let top_u0_insert_dst = format!("{comments_8000}{base_long}");
+
+    for (fmt_label, use_sha256) in [("sha1", false), ("sha256", true)] {
+        let gen_repo = if use_sha256 {
+            TempRepo::new_sha256("large-partial-gen-sha256")
+        } else {
+            TempRepo::new("large-partial-gen-sha1")
+        };
+        let target_repo = if use_sha256 {
+            TempRepo::new_sha256("large-partial-target-sha256")
+        } else {
+            TempRepo::new("large-partial-target-sha1")
+        };
+
+        // 1. Large partial top-of-file insertion of 8,000 80-byte comment lines (-U3 and -U0)
+        //    with neither blob stored must fail closed (exit 2) on the EOF-prefix budget rather
+        //    than hashing quadratically.
+        gen_repo.write_file("src/large_partial.rs", &base_long);
+        gen_repo.git(&["add", "src/large_partial.rs"]);
+        gen_repo.git(&["commit", "-m", "seed large partial base"]);
+
+        let base_oid = hash_git_blob_unstored(&target_repo, base_long.as_bytes());
+        let ins_oid = hash_git_blob_unstored(&target_repo, large_insert_dst.as_bytes());
+        let u0_oid = hash_git_blob_unstored(&target_repo, top_u0_insert_dst.as_bytes());
+        assert_blob_absent(&target_repo, &base_oid, fmt_label);
+        assert_blob_absent(&target_repo, &ins_oid, fmt_label);
+        assert_blob_absent(&target_repo, &u0_oid, fmt_label);
+
+        gen_repo.write_file("src/large_partial.rs", &large_insert_dst);
+        for (idx_mode, idx_flag) in [
+            ("full-index", "--full-index"),
+            ("abbrev7-index", "--abbrev=7"),
+        ] {
+            let u3_diff = String::from_utf8_lossy(
+                &gen_repo
+                    .git(&[
+                        "-c",
+                        "diff.noprefix=false",
+                        "diff",
+                        "--no-color",
+                        idx_flag,
+                        "--unified=3",
+                        "--src-prefix=a/",
+                        "--dst-prefix=b/",
+                        "HEAD",
+                        "--",
+                        "src/large_partial.rs",
+                    ])
+                    .stdout,
+            )
+            .into_owned();
+            assert!(
+                u3_diff.contains("@@ -1,4 +1,8004 @@"),
+                "{fmt_label} {idx_mode}: expected partial -U3 hunk, got header:\n{}",
+                u3_diff.lines().take(10).collect::<Vec<_>>().join("\n")
+            );
+
+            let budget_out = run_script_stdin_in(Some(target_repo.path()), &["--stdin"], &u3_diff);
+            assert_eq!(
+                budget_out.status.code(),
+                Some(2),
+                "{fmt_label} {idx_mode}: 8000-line partial --stdin diff with neither blob stored must fail closed (exit 2); stdout={}, stderr={}",
+                String::from_utf8_lossy(&budget_out.stdout),
+                String::from_utf8_lossy(&budget_out.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&budget_out.stderr)
+                    .contains("EOF-prefix verification budget"),
+                "{fmt_label} {idx_mode}: expected budget diagnostic, stderr={}",
+                String::from_utf8_lossy(&budget_out.stderr)
+            );
+
+            // The exact same patch succeeds in O(N) time when run in a repo holding the source
+            // blob, or standalone outside any git repository.
+            let stored_out = run_script_stdin_in(Some(gen_repo.path()), &["--stdin"], &u3_diff);
+            assert_eq!(
+                stored_out.status.code(),
+                Some(0),
+                "{fmt_label} {idx_mode}: 8000-line comment partial diff with stored source blob must pass; stderr={}",
+                String::from_utf8_lossy(&stored_out.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&stored_out.stdout).contains("0 non-test src/ lines added"),
+                "stdout={}",
+                String::from_utf8_lossy(&stored_out.stdout)
+            );
+
+            let standalone_out = run_script_stdin(&["--stdin"], &u3_diff);
+            assert_eq!(
+                standalone_out.status.code(),
+                Some(0),
+                "{fmt_label} {idx_mode}: standalone 8000-line comment partial diff must pass; stderr={}",
+                String::from_utf8_lossy(&standalone_out.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&standalone_out.stdout)
+                    .contains("0 non-test src/ lines added"),
+                "stdout={}",
+                String::from_utf8_lossy(&standalone_out.stdout)
+            );
+        }
+
+        // Normal worktree mode is unaffected and counts 0 lines in linear time.
+        let wt_out = run_script(gen_repo.path(), &["HEAD"]);
+        assert_eq!(
+            wt_out.status.code(),
+            Some(0),
+            "{fmt_label}: worktree mode on 8000-line comment edit must pass; stderr={}",
+            String::from_utf8_lossy(&wt_out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&wt_out.stdout).contains("0 non-test src/ lines added"),
+            "stdout={}",
+            String::from_utf8_lossy(&wt_out.stdout)
+        );
+
+        // -U0 top-of-file insertion (`@@ -0,0 +1,8000 @@`) with neither blob stored also hits
+        // the destination EOF-prefix verification budget cleanly.
+        gen_repo.write_file("src/large_partial.rs", &top_u0_insert_dst);
+        let u0_diff = String::from_utf8_lossy(
+            &gen_repo
+                .git(&[
+                    "-c",
+                    "diff.noprefix=false",
+                    "diff",
+                    "--no-color",
+                    "--abbrev=7",
+                    "--unified=0",
+                    "--src-prefix=a/",
+                    "--dst-prefix=b/",
+                    "HEAD",
+                    "--",
+                    "src/large_partial.rs",
+                ])
+                .stdout,
+        )
+        .into_owned();
+        assert!(u0_diff.contains("@@ -0,0 +1,8000 @@"));
+        let u0_budget = run_script_stdin_in(Some(target_repo.path()), &["--stdin"], &u0_diff);
+        assert_eq!(
+            u0_budget.status.code(),
+            Some(2),
+            "{fmt_label}: -U0 8000-line top insertion with neither blob stored must exit 2; stdout={}, stderr={}",
+            String::from_utf8_lossy(&u0_budget.stdout),
+            String::from_utf8_lossy(&u0_budget.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&u0_budget.stderr).contains("EOF-prefix verification budget"),
+            "stderr={}",
+            String::from_utf8_lossy(&u0_budget.stderr)
+        );
+
+        // 2. A complete (non-partial) 8,000-line comment modification with neither blob stored
+        //    is verified in O(N) via matches_blob_oid and still passes (exit 0, 0 counted lines).
+        let complete_base = "// header\npub fn kept() {}\n";
+        let complete_edit = format!("// header\n{comments_8000}pub fn kept() {{}}\n");
+        gen_repo.write_file("src/large_complete.rs", complete_base);
+        gen_repo.git(&["add", "src/large_complete.rs"]);
+        gen_repo.git(&["commit", "-m", "seed large complete base"]);
+        gen_repo.write_file("src/large_complete.rs", &complete_edit);
+        let complete_diff = String::from_utf8_lossy(
+            &gen_repo
+                .git(&[
+                    "-c",
+                    "diff.noprefix=false",
+                    "diff",
+                    "--no-color",
+                    "--abbrev=7",
+                    "--unified=3",
+                    "--src-prefix=a/",
+                    "--dst-prefix=b/",
+                    "HEAD",
+                    "--",
+                    "src/large_complete.rs",
+                ])
+                .stdout,
+        )
+        .into_owned();
+        let complete_out =
+            run_script_stdin_in(Some(target_repo.path()), &["--stdin"], &complete_diff);
+        assert_eq!(
+            complete_out.status.code(),
+            Some(0),
+            "{fmt_label}: complete 8000-line comment modification with neither blob stored must pass; stderr={}",
+            String::from_utf8_lossy(&complete_out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&complete_out.stdout).contains("0 non-test src/ lines added"),
+            "stdout={}",
+            String::from_utf8_lossy(&complete_out.stdout)
+        );
+
+        // 3. Large source-side partial deletion (8,000 80-byte comments deleted at top of a
+        //    longer file, neither blob stored) hits the source EOF-prefix verification budget.
+        gen_repo.write_file("src/large_del.rs", &large_insert_dst);
+        gen_repo.git(&["add", "src/large_del.rs"]);
+        gen_repo.git(&["commit", "-m", "seed large deletion base"]);
+        gen_repo.write_file("src/large_del.rs", &base_long);
+        let del_diff = String::from_utf8_lossy(
+            &gen_repo
+                .git(&[
+                    "-c",
+                    "diff.noprefix=false",
+                    "diff",
+                    "--no-color",
+                    "--abbrev=7",
+                    "--unified=3",
+                    "--src-prefix=a/",
+                    "--dst-prefix=b/",
+                    "HEAD",
+                    "--",
+                    "src/large_del.rs",
+                ])
+                .stdout,
+        )
+        .into_owned();
+        let del_budget = run_script_stdin_in(Some(target_repo.path()), &["--stdin"], &del_diff);
+        assert_eq!(
+            del_budget.status.code(),
+            Some(2),
+            "{fmt_label}: 8000-line partial source deletion with neither blob stored must exit 2; stdout={}, stderr={}",
+            String::from_utf8_lossy(&del_budget.stdout),
+            String::from_utf8_lossy(&del_budget.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&del_budget.stderr)
+                .contains("exhaustive source EOF-prefix verification budget"),
+            "stderr={}",
+            String::from_utf8_lossy(&del_budget.stderr)
+        );
+
+        // 4. Forged patches cannot bypass verification via large padding or past-budget EOF:
+        //    (a) 2-line source padded with 8,000 fake deletions catches established EOF at line 2;
+        //    (b) 8,000-line source + 400 altered constants (`/*..*/`) + 1 fake deletion fails
+        //        closed on the budget rather than counting 0 lines.
+        let mut consts_400 = String::new();
+        for i in 0..400 {
+            consts_400.push_str(&format!("pub const C{i}: usize = {i};\n"));
+        }
+        let small_src_padded_dst = format!("// header\n{consts_400}pub fn kept() {{}}\n");
+        gen_repo.write_file("src/forged_small.rs", complete_base);
+        gen_repo.git(&["add", "src/forged_small.rs"]);
+        gen_repo.git(&["commit", "-m", "seed forged small base"]);
+        gen_repo.write_file("src/forged_small.rs", &small_src_padded_dst);
+        let forged_small_raw = String::from_utf8_lossy(
+            &gen_repo
+                .git(&[
+                    "-c",
+                    "diff.noprefix=false",
+                    "diff",
+                    "--no-color",
+                    "--abbrev=7",
+                    "--unified=3",
+                    "--src-prefix=a/",
+                    "--dst-prefix=b/",
+                    "HEAD",
+                    "--",
+                    "src/forged_small.rs",
+                ])
+                .stdout,
+        )
+        .into_owned();
+        let mut ghost_dels = String::new();
+        for i in 0..8_000 {
+            ghost_dels.push_str(&format!("-// ghost {i:05} {:x<64}\n", ""));
+        }
+        let forged_small_padded = format!(
+            "{}{ghost_dels}",
+            forged_small_raw
+                .replacen("@@ -1,2 +1,402 @@", "@@ -1,8002 +1,402 @@", 1)
+                .replacen("+pub const C0: usize = 0;\n", "+/*\n", 1)
+                .replacen("+pub const C399: usize = 399;\n", "+*/\n", 1)
+        );
+        let forged_small_out =
+            run_script_stdin_in(Some(target_repo.path()), &["--stdin"], &forged_small_padded);
+        assert_eq!(
+            forged_small_out.status.code(),
+            Some(2),
+            "{fmt_label}: 2-line source padded with 8000 fake deletions must exit 2; stdout={}, stderr={}",
+            String::from_utf8_lossy(&forged_small_out.stdout),
+            String::from_utf8_lossy(&forged_small_out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&forged_small_out.stderr)
+                .contains("established source EOF at line 2"),
+            "stderr={}",
+            String::from_utf8_lossy(&forged_small_out.stderr)
+        );
+
+        let big_forged_src = format!("{comments_8000}pub fn kept() {{}}\n");
+        let big_forged_dst = format!("{comments_8000}{consts_400}pub fn kept() {{}}\n");
+        gen_repo.write_file("src/forged_big.rs", &big_forged_src);
+        gen_repo.git(&["add", "src/forged_big.rs"]);
+        gen_repo.git(&["commit", "-m", "seed forged big base"]);
+        gen_repo.write_file("src/forged_big.rs", &big_forged_dst);
+        let forged_big_raw = String::from_utf8_lossy(
+            &gen_repo
+                .git(&[
+                    "-c",
+                    "diff.noprefix=false",
+                    "diff",
+                    "--no-color",
+                    "--abbrev=7",
+                    "--unified=8005",
+                    "--src-prefix=a/",
+                    "--dst-prefix=b/",
+                    "HEAD",
+                    "--",
+                    "src/forged_big.rs",
+                ])
+                .stdout,
+        )
+        .into_owned();
+        let forged_big_merged = format!(
+            "{}-pub fn ghost() {{}}\n",
+            forged_big_raw
+                .replacen("@@ -1,8001 +1,8401 @@", "@@ -1,8002 +1,8401 @@", 1)
+                .replacen("+pub const C0: usize = 0;\n", "+/*\n", 1)
+                .replacen("+pub const C399: usize = 399;\n", "+*/\n", 1)
+        );
+        assert!(forged_big_merged.contains("@@ -1,8002 +1,8401 @@"));
+        let forged_big_out =
+            run_script_stdin_in(Some(target_repo.path()), &["--stdin"], &forged_big_merged);
+        assert_eq!(
+            forged_big_out.status.code(),
+            Some(2),
+            "{fmt_label}: 8001-line forged patch with merged ghost deletion must fail closed (exit 2); stdout={}, stderr={}",
+            String::from_utf8_lossy(&forged_big_out.stdout),
+            String::from_utf8_lossy(&forged_big_out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&forged_big_out.stderr)
+                .contains("EOF-prefix verification budget"),
+            "stderr={}",
+            String::from_utf8_lossy(&forged_big_out.stderr)
+        );
+
+        // 5. Valid moderate partial patch well within budget still passes with exact counts.
+        let comments_200 = make_comment_block(200);
+        let mod_partial_dst = format!(
+            "// header\n{comments_200}pub const M0: usize = 0;\npub const M1: usize = 1;\n{}",
+            &base_long["// header\n".len()..]
+        );
+        gen_repo.write_file("src/mod_partial.rs", &base_long);
+        gen_repo.git(&["add", "src/mod_partial.rs"]);
+        gen_repo.git(&["commit", "-m", "seed moderate partial base"]);
+        gen_repo.write_file("src/mod_partial.rs", &mod_partial_dst);
+        let mod_partial_diff = String::from_utf8_lossy(
+            &gen_repo
+                .git(&[
+                    "-c",
+                    "diff.noprefix=false",
+                    "diff",
+                    "--no-color",
+                    "--abbrev=7",
+                    "--unified=3",
+                    "--src-prefix=a/",
+                    "--dst-prefix=b/",
+                    "HEAD",
+                    "--",
+                    "src/mod_partial.rs",
+                ])
+                .stdout,
+        )
+        .into_owned();
+        let mod_partial_out =
+            run_script_stdin_in(Some(target_repo.path()), &["--stdin"], &mod_partial_diff);
+        assert_eq!(
+            mod_partial_out.status.code(),
+            Some(0),
+            "{fmt_label}: valid moderate partial diff within budget must pass; stderr={}",
+            String::from_utf8_lossy(&mod_partial_out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&mod_partial_out.stdout)
+                .contains("2 non-test src/ lines added"),
+            "stdout={}",
+            String::from_utf8_lossy(&mod_partial_out.stdout)
+        );
+    }
+
+    // 6. Run-wide budget sharing and empty-line op-count bounding (SHA-1):
+    //    (a) 10,000 blank lines inserted at top of a longer file fail closed on budget;
+    //    (b) multiple individually-under-budget partial files whose combined prefix work exceeds
+    //        the 32 MiB run-wide budget fail closed on budget.
+    let gen_repo = TempRepo::new("large-partial-multi-gen");
+    let target_repo = TempRepo::new("large-partial-multi-target");
+
+    let blanks_10000 = "\n".repeat(10_000);
+    let blank_dst = format!(
+        "// header\n{blanks_10000}{}",
+        &base_long["// header\n".len()..]
+    );
+    gen_repo.write_file("src/blanks.rs", &base_long);
+    gen_repo.git(&["add", "src/blanks.rs"]);
+    gen_repo.git(&["commit", "-m", "seed blanks base"]);
+    gen_repo.write_file("src/blanks.rs", &blank_dst);
+    let blank_diff = String::from_utf8_lossy(
+        &gen_repo
+            .git(&[
+                "-c",
+                "diff.noprefix=false",
+                "diff",
+                "--no-color",
+                "--abbrev=7",
+                "--unified=3",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                "HEAD",
+                "--",
+                "src/blanks.rs",
+            ])
+            .stdout,
+    )
+    .into_owned();
+    let blank_out = run_script_stdin_in(Some(target_repo.path()), &["--stdin"], &blank_diff);
+    assert_eq!(
+        blank_out.status.code(),
+        Some(2),
+        "10000-blank-line partial diff must fail closed on budget; stdout={}, stderr={}",
+        String::from_utf8_lossy(&blank_out.stdout),
+        String::from_utf8_lossy(&blank_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&blank_out.stderr).contains("EOF-prefix verification budget"),
+        "stderr={}",
+        String::from_utf8_lossy(&blank_out.stderr)
+    );
+
+    let comments_400 = make_comment_block(400);
+    let multi_dst = format!(
+        "// header\n{comments_400}{}",
+        &base_long["// header\n".len()..]
+    );
+    for idx in 0..5 {
+        let p = format!("src/multi_{idx}.rs");
+        gen_repo.write_file(&p, &base_long);
+    }
+    gen_repo.git(&[
+        "add",
+        "src/multi_0.rs",
+        "src/multi_1.rs",
+        "src/multi_2.rs",
+        "src/multi_3.rs",
+        "src/multi_4.rs",
+    ]);
+    gen_repo.git(&["commit", "-m", "seed multi partial files"]);
+    for idx in 0..5 {
+        let p = format!("src/multi_{idx}.rs");
+        gen_repo.write_file(&p, &multi_dst);
+    }
+    let single_multi = String::from_utf8_lossy(
+        &gen_repo
+            .git(&[
+                "-c",
+                "diff.noprefix=false",
+                "diff",
+                "--no-color",
+                "--abbrev=7",
+                "--unified=3",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                "HEAD",
+                "--",
+                "src/multi_0.rs",
+            ])
+            .stdout,
+    )
+    .into_owned();
+    let single_multi_out =
+        run_script_stdin_in(Some(target_repo.path()), &["--stdin"], &single_multi);
+    assert_eq!(
+        single_multi_out.status.code(),
+        Some(0),
+        "single 400-line 80-byte partial diff must pass under budget; stderr={}",
+        String::from_utf8_lossy(&single_multi_out.stderr)
+    );
+
+    let combined_multi = String::from_utf8_lossy(
+        &gen_repo
+            .git(&[
+                "-c",
+                "diff.noprefix=false",
+                "diff",
+                "--no-color",
+                "--abbrev=7",
+                "--unified=3",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                "HEAD",
+                "--",
+                "src/multi_0.rs",
+                "src/multi_1.rs",
+                "src/multi_2.rs",
+                "src/multi_3.rs",
+                "src/multi_4.rs",
+            ])
+            .stdout,
+    )
+    .into_owned();
+    let combined_multi_out =
+        run_script_stdin_in(Some(target_repo.path()), &["--stdin"], &combined_multi);
+    assert_eq!(
+        combined_multi_out.status.code(),
+        Some(2),
+        "combined multi-file partial diff exceeding run-wide budget must exit 2; stdout={}, stderr={}",
+        String::from_utf8_lossy(&combined_multi_out.stdout),
+        String::from_utf8_lossy(&combined_multi_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&combined_multi_out.stderr)
+            .contains("EOF-prefix verification budget"),
+        "stderr={}",
+        String::from_utf8_lossy(&combined_multi_out.stderr)
+    );
 }

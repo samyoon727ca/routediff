@@ -233,6 +233,8 @@ HEX_DIGITS = set("0123456789abcdefABCDEF")
 RUST_WHITESPACE = frozenset("\t\n\x0b\x0c\r \x85\u200e\u200f\u2028\u2029")
 VALID_GIT_MODES = frozenset({"100644", "100755", "120000", "160000"})
 REGULAR_GIT_MODES = frozenset({"100644", "100755"})
+MAX_EOF_PREFIX_HASH_BYTES = 32 * 1024 * 1024
+MAX_EOF_PREFIX_HASH_OPS = 16384
 
 RE_OLD_MODE = re.compile(r"^old mode ([0-7]{6})$")
 RE_NEW_MODE = re.compile(r"^new mode ([0-7]{6})$")
@@ -1806,11 +1808,51 @@ def matches_blob_oid(
     return None
 
 
+class EofPrefixBudget:
+    def __init__(
+        self,
+        max_bytes: int = MAX_EOF_PREFIX_HASH_BYTES,
+        max_ops: int = MAX_EOF_PREFIX_HASH_OPS,
+    ) -> None:
+        self.max_bytes = max_bytes
+        self.max_ops = max_ops
+        self.used_bytes = 0
+        self.used_ops = 0
+
+    def consume(self, byte_count: int, op_count: int) -> bool:
+        if (
+            self.used_bytes + byte_count > self.max_bytes
+            or self.used_ops + op_count > self.max_ops
+        ):
+            return False
+        self.used_bytes += byte_count
+        self.used_ops += op_count
+        return True
+
+
+def raise_eof_prefix_budget_exceeded(
+    dst_path: str,
+    side: str,
+    line_count: int,
+    expected_oid: str,
+    budget: EofPrefixBudget,
+) -> None:
+    raise RuntimeError(
+        f"partial --stdin diff for {dst_path} exceeds exhaustive {side} EOF-prefix "
+        f"verification budget ({budget.max_bytes} bytes / {budget.max_ops} hashes) "
+        f"at line {line_count} ({expected_oid}); run in a repository containing the "
+        f"source or destination blob or provide a complete patch"
+    )
+
+
 def find_established_eof_prefix(
     lines: List[bytes],
     limit_exclusive: int,
     expected_oid: Optional[str],
     repo_obj_format: str,
+    budget: EofPrefixBudget,
+    dst_path: str,
+    side: str,
 ) -> Optional[int]:
     if not is_valid_blob_oid_prefix(expected_oid, repo_obj_format):
         return None
@@ -1825,16 +1867,27 @@ def find_established_eof_prefix(
     buf = bytearray()
     for line_count in range(1, max_prefix + 1):
         line = lines[line_count - 1]
+        next_len = len(buf) + (1 if line_count > 1 else 0) + len(line)
+        nl_header = f"blob {next_len + 1}\0".encode("ascii")
+        if not budget.consume(len(nl_header) + next_len + 1, 1):
+            raise_eof_prefix_budget_exceeded(
+                dst_path, side, line_count, expected_oid, budget
+            )
         if line_count > 1:
             buf.append(10)
         buf.extend(line)
-        h_nl = hash_fn(f"blob {len(buf) + 1}\0".encode("ascii"))
+        h_nl = hash_fn(nl_header)
         h_nl.update(buf)
         h_nl.update(b"\n")
         if h_nl.hexdigest().startswith(expected_oid):
             return line_count
         if line != b"":
-            h_no_nl = hash_fn(f"blob {len(buf)}\0".encode("ascii"))
+            no_nl_header = f"blob {next_len}\0".encode("ascii")
+            if not budget.consume(len(no_nl_header) + next_len, 1):
+                raise_eof_prefix_budget_exceeded(
+                    dst_path, side, line_count, expected_oid, budget
+                )
+            h_no_nl = hash_fn(no_nl_header)
             h_no_nl.update(buf)
             if h_no_nl.hexdigest().startswith(expected_oid):
                 return line_count
@@ -2002,6 +2055,7 @@ def count_stdin_record(
     rec: FileRecord,
     repo_obj_format: Optional[str],
     blob_cache: Dict[str, Optional[Tuple[str, bytes]]],
+    eof_prefix_budget: EofPrefixBudget,
 ) -> int:
     in_git_repo = repo_obj_format is not None
     if repo_obj_format is not None:
@@ -2261,7 +2315,13 @@ def count_stdin_record(
 
         if repo_obj_format is not None and not is_submodule:
             src_eof_line = find_established_eof_prefix(
-                src_lines, rec.old_after, rec.index_old, repo_obj_format
+                src_lines,
+                rec.old_after,
+                rec.index_old,
+                repo_obj_format,
+                eof_prefix_budget,
+                rec.dst_path,
+                "source",
             )
             if src_eof_line is not None:
                 raise RuntimeError(
@@ -2269,7 +2329,13 @@ def count_stdin_record(
                     f"for {rec.dst_path} ({rec.index_old})"
                 )
             dst_eof_line = find_established_eof_prefix(
-                dst_lines, rec.new_after, rec.index_new, repo_obj_format
+                dst_lines,
+                rec.new_after,
+                rec.index_new,
+                repo_obj_format,
+                eof_prefix_budget,
+                rec.dst_path,
+                "destination",
             )
             if dst_eof_line is not None:
                 raise RuntimeError(
@@ -2324,11 +2390,14 @@ def main() -> int:
     file_counts: Dict[str, int] = {}
     total = 0
     blob_cache: Dict[str, Optional[Tuple[str, bytes]]] = {}
+    eof_prefix_budget = EofPrefixBudget()
     try:
         repo_obj_format = detect_git_repo() if dst_mode == "stdin" else None
         for rec in records:
             if dst_mode == "stdin":
-                count = count_stdin_record(rec, repo_obj_format, blob_cache)
+                count = count_stdin_record(
+                    rec, repo_obj_format, blob_cache, eof_prefix_budget
+                )
             else:
                 if (
                     not rec.counted
