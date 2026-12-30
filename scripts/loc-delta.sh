@@ -1746,6 +1746,36 @@ def reconstruct_src_from_dst(
     return reconstructed
 
 
+def reconstruct_complete_dst_from_hunks(rec: FileRecord) -> Optional[bytes]:
+    if not rec.hunks or not (rec.dst_eof or rec.src_eof):
+        return None
+    src_pos = 0
+    dst_pos = 0
+    dst_lines: List[bytes] = []
+    for old_start, old_count, new_start, new_count, ops in rec.hunks:
+        old_before = old_start - 1 if old_count > 0 else old_start
+        new_before = new_start - 1 if new_count > 0 else new_start
+        if old_before != src_pos or new_before != dst_pos:
+            return None
+        for kind, payload in ops:
+            if kind == "+":
+                dst_lines.append(payload)
+                dst_pos += 1
+            elif kind == " ":
+                dst_lines.append(payload)
+                src_pos += 1
+                dst_pos += 1
+            elif kind == "-":
+                src_pos += 1
+    if src_pos != rec.old_after or dst_pos != rec.new_after:
+        raise RuntimeError(f"internal hunk accounting mismatch for {rec.dst_path}")
+    if not dst_lines:
+        if rec.dst_eof:
+            raise RuntimeError(f"no-newline EOF marker on empty destination in {rec.dst_path}")
+        return b""
+    return b"\n".join(dst_lines) + (b"" if rec.dst_eof else b"\n")
+
+
 def detect_git_repo() -> Optional[str]:
     """Return the repository object format ('sha1' or 'sha256') if inside a
     valid Git repository, or None only for genuine standalone operation outside
@@ -2078,6 +2108,37 @@ def count_stdin_record(
         assert code_flags is not None
         return sum(1 for lineno, _ in rec.added_lines if code_flags[lineno - 1])
 
+    complete_dst = reconstruct_complete_dst_from_hunks(rec)
+    if complete_dst is not None:
+        if rec.index_old is not None and rec.index_new is not None:
+            source_desc = f"{rec.dst_path} (complete patch {rec.index_old}..{rec.index_new})"
+        else:
+            source_desc = f"{rec.dst_path} (complete patch)"
+        dst_lines = verify_dst_bytes(rec, complete_dst, source_desc)
+        reconstructed_src = reconstruct_src_from_dst(rec, complete_dst, source_desc)
+        if reconstructed_src == complete_dst:
+            raise RuntimeError(f"patch hunks leave file unchanged for {source_desc}")
+        if repo_obj_format is not None and not is_submodule:
+            actual_dst_oid = git_blob_oid(complete_dst, repo_obj_format)
+            actual_src_oid = git_blob_oid(reconstructed_src, repo_obj_format)
+            if rec.index_new is not None and not is_all_zeros(rec.index_new):
+                if not actual_dst_oid.startswith(rec.index_new):
+                    raise RuntimeError(
+                        f"reconstructed destination blob hash {actual_dst_oid} does not match "
+                        f"index destination hash {rec.index_new} for {source_desc}"
+                    )
+            if rec.index_old is not None and not is_all_zeros(rec.index_old):
+                if not actual_src_oid.startswith(rec.index_old):
+                    raise RuntimeError(
+                        f"reconstructed source blob hash {actual_src_oid} does not match "
+                        f"index source hash {rec.index_old} for {source_desc}"
+                    )
+        if not rec.counted or not rec.added_lines:
+            return 0
+        code_flags = lex_rust_lines(dst_lines, complete=True)
+        assert code_flags is not None
+        return sum(1 for lineno, _ in rec.added_lines if code_flags[lineno - 1])
+
     if not rec.counted or not rec.added_lines:
         return 0
 
@@ -2087,8 +2148,7 @@ def count_stdin_record(
         while end + 1 in rec.dst_seen:
             end += 1
         prefix_lines = [rec.dst_seen[n] for n in range(1, end + 1)]
-        complete = rec.dst_eof and end == rec.new_after
-        code_flags = lex_rust_lines(prefix_lines, complete=complete)
+        code_flags = lex_rust_lines(prefix_lines, complete=False)
         if code_flags is not None:
             return sum(1 for lineno, _ in rec.added_lines if code_flags[lineno - 1])
 
