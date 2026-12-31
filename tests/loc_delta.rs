@@ -6090,10 +6090,13 @@ fn stdin_bounds_eof_prefix_verification_on_large_partial_patches() {
         );
     }
 
-    // 6. Run-wide budget sharing and empty-line op-count bounding (SHA-1):
-    //    (a) 10,000 blank lines inserted at top of a longer file fail closed on budget;
+    // 6. Run-wide budget sharing and single-file / multi-file limit bounding (SHA-1):
+    //    (a) 10,000 blank lines inserted at top of a longer file fail closed on the 32 MiB
+    //        byte budget (at line 8,173 after 8,179 hashes);
     //    (b) multiple individually-under-budget partial files whose combined prefix work exceeds
-    //        the 32 MiB run-wide budget fail closed on budget.
+    //        the 32 MiB run-wide byte budget fail closed on budget;
+    //    (c) 16 vs. 17 partial files with 1,000 blank additions each exercise the 16,384
+    //        run-wide hash-operation limit while remaining well below the 32 MiB byte budget.
     let gen_repo = TempRepo::new("large-partial-multi-gen");
     let target_repo = TempRepo::new("large-partial-multi-target");
 
@@ -6223,5 +6226,85 @@ fn stdin_bounds_eof_prefix_verification_on_large_partial_patches() {
             .contains("EOF-prefix verification budget"),
         "stderr={}",
         String::from_utf8_lossy(&combined_multi_out.stderr)
+    );
+
+    let blanks_1000 = "\n".repeat(1_000);
+    let op_limit_dst = format!(
+        "// header\n{blanks_1000}{}",
+        &base_long["// header\n".len()..]
+    );
+    let op_limit_paths: Vec<String> = (0..17)
+        .map(|idx| format!("src/op_limit_{idx:02}.rs"))
+        .collect();
+    for p in &op_limit_paths {
+        gen_repo.write_file(p, &base_long);
+    }
+    let mut add_args = vec!["add"];
+    add_args.extend(op_limit_paths.iter().map(String::as_str));
+    gen_repo.git(&add_args);
+    gen_repo.git(&["commit", "-m", "seed op-limit partial files"]);
+    for p in &op_limit_paths {
+        gen_repo.write_file(p, &op_limit_dst);
+    }
+
+    let op_base_oid = hash_git_blob_unstored(&target_repo, base_long.as_bytes());
+    let op_dst_oid = hash_git_blob_unstored(&target_repo, op_limit_dst.as_bytes());
+    assert_blob_absent(&target_repo, &op_base_oid, "op-limit sha1 base");
+    assert_blob_absent(&target_repo, &op_dst_oid, "op-limit sha1 dst");
+
+    let build_op_limit_diff = |paths: &[String]| -> String {
+        let mut args = vec![
+            "-c",
+            "diff.noprefix=false",
+            "diff",
+            "--no-color",
+            "--abbrev=7",
+            "--unified=3",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "HEAD",
+            "--",
+        ];
+        args.extend(paths.iter().map(String::as_str));
+        String::from_utf8_lossy(&gen_repo.git(&args).stdout).into_owned()
+    };
+
+    // Each file consumes 1,012 hashes (6 source + 1,006 destination) and 524,010 bytes (~0.50 MiB).
+    // 16 files consume 16,192 hashes (<= 16,384) and ~8.00 MiB (<< 32 MiB) and must pass.
+    let op_limit_16 = build_op_limit_diff(&op_limit_paths[..16]);
+    assert_eq!(op_limit_16.matches("@@ -1,4 +1,1004 @@").count(), 16);
+    let op_limit_16_out = run_script_stdin_in(Some(target_repo.path()), &["--stdin"], &op_limit_16);
+    assert_eq!(
+        op_limit_16_out.status.code(),
+        Some(0),
+        "16 partial files (16,192 hashes, ~8.00 MiB) must pass under both budgets; stderr={}",
+        String::from_utf8_lossy(&op_limit_16_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&op_limit_16_out.stdout).contains("0 non-test src/ lines added"),
+        "stdout={}",
+        String::from_utf8_lossy(&op_limit_16_out.stdout)
+    );
+
+    // 17 files total only ~8.50 MiB uncapped (<< 32 MiB), so only the 16,384-hash limit triggers—
+    // specifically on src/op_limit_16.rs at destination line 186
+    // (16,192 + 6 source + 2 line-1 + 184 blank lines = 16,384 hashes used through line 185).
+    let op_limit_17 = build_op_limit_diff(&op_limit_paths);
+    assert_eq!(op_limit_17.matches("@@ -1,4 +1,1004 @@").count(), 17);
+    let op_limit_17_out = run_script_stdin_in(Some(target_repo.path()), &["--stdin"], &op_limit_17);
+    assert_eq!(
+        op_limit_17_out.status.code(),
+        Some(2),
+        "17 partial files exceeding 16,384-hash op limit must exit 2; stdout={}, stderr={}",
+        String::from_utf8_lossy(&op_limit_17_out.stdout),
+        String::from_utf8_lossy(&op_limit_17_out.stderr)
+    );
+    let op_limit_17_stderr = String::from_utf8_lossy(&op_limit_17_out.stderr);
+    assert!(
+        op_limit_17_stderr.contains("src/op_limit_16.rs")
+            && op_limit_17_stderr.contains("exhaustive destination EOF-prefix verification budget")
+            && op_limit_17_stderr.contains("16384 hashes")
+            && op_limit_17_stderr.contains("at line 186"),
+        "expected 16384-hash op-limit failure at src/op_limit_16.rs line 186; stderr={op_limit_17_stderr}"
     );
 }
