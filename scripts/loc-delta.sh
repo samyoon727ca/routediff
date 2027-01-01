@@ -262,7 +262,11 @@ def fail(line_no: int, msg: str) -> None:
 
 
 def is_valid_git_path(path: str) -> bool:
-    if not path or path.startswith("/") or any(c in path for c in ("\x00", "\r", "\\")):
+    if (
+        not path
+        or path.startswith("/")
+        or any(ord(c) < 0x20 or ord(c) == 0x7F or c in ('"', "\\") for c in path)
+    ):
         return False
     return all(part not in ("", ".", "..") for part in path.split("/"))
 

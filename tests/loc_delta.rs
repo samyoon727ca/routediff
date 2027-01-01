@@ -24,6 +24,9 @@ const GIT_ISOLATION_ENV_VARS: &[&str] = &[
     "GIT_SHALLOW_FILE",
     "GIT_QUARANTINE_PATH",
     "GIT_CONFIG",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_CONFIG_NOSYSTEM",
     "GIT_CONFIG_PARAMETERS",
     "GIT_CONFIG_COUNT",
 ];
@@ -39,6 +42,10 @@ fn clear_git_repo_env(cmd: &mut Command) {
             }
         }
     }
+    // Isolate test Git commands from host global and system configs by default while
+    // allowing individual tests to override GIT_CONFIG_GLOBAL / GIT_CONFIG_SYSTEM.
+    cmd.env("GIT_CONFIG_GLOBAL", "/dev/null");
+    cmd.env("GIT_CONFIG_SYSTEM", "/dev/null");
 }
 
 struct TempRepo {
@@ -3223,6 +3230,10 @@ fn stdin_fails_closed_on_git_errors_non_blob_ids_and_ambiguous_hashes() {
             "GIT_CONFIG_GLOBAL=malformed",
             ("GIT_CONFIG_GLOBAL", bad_cfg_str),
         ),
+        (
+            "GIT_CONFIG_SYSTEM=malformed",
+            ("GIT_CONFIG_SYSTEM", bad_cfg_str),
+        ),
     ] {
         let out = run_script_stdin_in_with_env(
             Some(repo.path()),
@@ -6306,5 +6317,425 @@ fn stdin_bounds_eof_prefix_verification_on_large_partial_patches() {
             && op_limit_17_stderr.contains("16384 hashes")
             && op_limit_17_stderr.contains("at line 186"),
         "expected 16384-hash op-limit failure at src/op_limit_16.rs line 186; stderr={op_limit_17_stderr}"
+    );
+}
+
+#[test]
+fn rejects_embedded_tabs_and_control_chars_in_unquoted_git_paths() {
+    let repo = TempRepo::new("embedded-tab-path");
+
+    let body_400: String = (0..400)
+        .map(|i| format!("pub const PROD_{i}: usize = {i};\n"))
+        .collect();
+    let added_400: String = body_400.lines().map(|line| format!("+{line}\n")).collect();
+    let blob_oid = hash_git_blob_unstored(&repo, body_400.as_bytes());
+    let zero_oid = "0".repeat(blob_oid.len());
+
+    // 1. Control: the ordinary 400-line new-file patch fails the cap (exit 1, 400 lines)
+    //    both standalone and inside a repository, with or without a single trailing
+    //    separator tab on the +++ header.
+    for (label, plus_suffix) in [
+        ("ordinary", ""),
+        ("ordinary-with-single-trailing-tab", "\t"),
+    ] {
+        let ordinary_patch = format!(
+            "diff --git a/src/production.rs b/src/production.rs\n\
+             new file mode 100644\n\
+             index {zero_oid}..{blob_oid}\n\
+             --- /dev/null\n\
+             +++ b/src/production.rs{plus_suffix}\n\
+             @@ -0,0 +1,400 @@\n\
+             {added_400}"
+        );
+        for (mode, out) in [
+            (
+                "standalone",
+                run_script_stdin(&["--stdin"], &ordinary_patch),
+            ),
+            (
+                "repo",
+                run_script_stdin_in(Some(repo.path()), &["--stdin"], &ordinary_patch),
+            ),
+        ] {
+            assert_eq!(
+                out.status.code(),
+                Some(1),
+                "{label} ({mode}): ordinary 400-line patch must exit 1; stdout={}, stderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("400 non-test src/ lines added"),
+                "{label} ({mode}): stderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    // 2. Reviewer's exact reproducer: 400-line new-file body and matching Git blob ID
+    //    with `src/production.rs\tfoo/tests.rs` in both diff --git paths and +++ header
+    //    must fail closed with exit 2 (never exit 0 with 0 lines), both standalone and
+    //    inside a repository (even when the blob is stored in the repo).
+    repo.write_file("src/production.rs", &body_400);
+    repo.git(&["add", "src/production.rs"]);
+    repo.git(&["commit", "-m", "store 400-line blob"]);
+
+    let embedded_tab_both = format!(
+        "diff --git a/src/production.rs\tfoo/tests.rs b/src/production.rs\tfoo/tests.rs\n\
+         new file mode 100644\n\
+         index {zero_oid}..{blob_oid}\n\
+         --- /dev/null\n\
+         +++ b/src/production.rs\tfoo/tests.rs\n\
+         @@ -0,0 +1,400 @@\n\
+         {added_400}"
+    );
+    let embedded_tab_plus_only = format!(
+        "diff --git a/src/production.rs b/src/production.rs\n\
+         new file mode 100644\n\
+         index {zero_oid}..{blob_oid}\n\
+         --- /dev/null\n\
+         +++ b/src/production.rs\tfoo/tests.rs\n\
+         @@ -0,0 +1,400 @@\n\
+         {added_400}"
+    );
+    let embedded_tab_plus_and_trailing_tab = format!(
+        "diff --git a/src/production.rs b/src/production.rs\n\
+         new file mode 100644\n\
+         index {zero_oid}..{blob_oid}\n\
+         --- /dev/null\n\
+         +++ b/src/production.rs\tfoo/tests.rs\t\n\
+         @@ -0,0 +1,400 @@\n\
+         {added_400}"
+    );
+    let double_trailing_tab = format!(
+        "diff --git a/src/my file.rs b/src/my file.rs\n\
+         new file mode 100644\n\
+         index {zero_oid}..{blob_oid}\n\
+         --- /dev/null\n\
+         +++ b/src/my file.rs\t\t\n\
+         @@ -0,0 +1,400 @@\n\
+         {added_400}"
+    );
+    let trailing_tab_in_diff_git = format!(
+        "diff --git a/src/production.rs\t b/src/production.rs\t\n\
+         new file mode 100644\n\
+         index {zero_oid}..{blob_oid}\n\
+         --- /dev/null\n\
+         +++ b/src/production.rs\t\n\
+         @@ -0,0 +1,400 @@\n\
+         {added_400}"
+    );
+    let embedded_tab_minus = concat!(
+        "diff --git a/src/production.rs b/src/production.rs\n",
+        "index 1111111..2222222 100644\n",
+        "--- a/src/production.rs\tfoo/tests.rs\n",
+        "+++ b/src/production.rs\n",
+        "@@ -1,1 +1,2 @@\n",
+        " pub fn kept() {}\n",
+        "+pub fn added() {}\n",
+    );
+    let embedded_tab_rename = concat!(
+        "diff --git a/src/a.rs b/src/b.rs\n",
+        "similarity index 100%\n",
+        "rename from src/a.rs\tfoo\n",
+        "rename to src/b.rs\n",
+    );
+    let control_char_vtab = format!(
+        "diff --git a/src/production.rs\x0bfoo/tests.rs b/src/production.rs\x0bfoo/tests.rs\n\
+         new file mode 100644\n\
+         index {zero_oid}..{blob_oid}\n\
+         --- /dev/null\n\
+         +++ b/src/production.rs\x0bfoo/tests.rs\n\
+         @@ -0,0 +1,400 @@\n\
+         {added_400}"
+    );
+    let control_char_esc = format!(
+        "diff --git a/src/production.rs\x1bfoo/tests.rs b/src/production.rs\x1bfoo/tests.rs\n\
+         new file mode 100644\n\
+         index {zero_oid}..{blob_oid}\n\
+         --- /dev/null\n\
+         +++ b/src/production.rs\x1bfoo/tests.rs\n\
+         @@ -0,0 +1,400 @@\n\
+         {added_400}"
+    );
+    let unquoted_quote_char = format!(
+        "diff --git a/src/\"production.rs\" b/src/\"production.rs\"\n\
+         new file mode 100644\n\
+         index {zero_oid}..{blob_oid}\n\
+         --- /dev/null\n\
+         +++ b/src/\"production.rs\"\n\
+         @@ -0,0 +1,400 @@\n\
+         {added_400}"
+    );
+
+    for (label, malformed) in [
+        ("embedded-tab-both", embedded_tab_both.as_str()),
+        ("embedded-tab-plus-only", embedded_tab_plus_only.as_str()),
+        (
+            "embedded-tab-plus-and-trailing",
+            embedded_tab_plus_and_trailing_tab.as_str(),
+        ),
+        ("double-trailing-tab", double_trailing_tab.as_str()),
+        ("trailing-tab-diff-git", trailing_tab_in_diff_git.as_str()),
+        ("embedded-tab-minus", embedded_tab_minus),
+        ("embedded-tab-rename", embedded_tab_rename),
+        ("control-char-vtab", control_char_vtab.as_str()),
+        ("control-char-esc", control_char_esc.as_str()),
+        ("unquoted-quote-char", unquoted_quote_char.as_str()),
+    ] {
+        for (mode, out) in [
+            ("standalone", run_script_stdin(&["--stdin"], malformed)),
+            (
+                "repo",
+                run_script_stdin_in(Some(repo.path()), &["--stdin"], malformed),
+            ),
+        ] {
+            assert_eq!(
+                out.status.code(),
+                Some(2),
+                "{label} ({mode}): malformed header must fail closed with exit 2; stdout={}, stderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    // 3. Genuine Git diffs for filenames containing spaces emit a single trailing separator
+    //    tab on --- and +++ headers; confirm both creation and modification continue to work.
+    let space_repo = TempRepo::new("spaced-filename-trailing-tab");
+    space_repo.write_file("src/my file.rs", "pub fn first() {}\npub fn second() {}\n");
+    space_repo.git(&["add", "src/my file.rs"]);
+    space_repo.git(&["commit", "-m", "add spaced file"]);
+
+    let create_diff = String::from_utf8_lossy(
+        &space_repo
+            .git(&[
+                "diff",
+                "--no-color",
+                "--unified=3",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                "HEAD~1",
+                "HEAD",
+            ])
+            .stdout,
+    )
+    .into_owned();
+    assert!(
+        create_diff.contains("+++ b/src/my file.rs\t\n"),
+        "expected git diff to emit trailing separator tab for spaced filename:\n{create_diff}"
+    );
+    for (mode, out) in [
+        ("rev", run_script(space_repo.path(), &["HEAD~1", "HEAD"])),
+        (
+            "stdin-standalone",
+            run_script_stdin(&["--stdin"], &create_diff),
+        ),
+        (
+            "stdin-repo",
+            run_script_stdin_in(Some(space_repo.path()), &["--stdin"], &create_diff),
+        ),
+    ] {
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "spaced file create ({mode}) must exit 0; stdout={}, stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("2 non-test src/ lines added"),
+            "spaced file create ({mode}): stdout={}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+
+    space_repo.write_file(
+        "src/my file.rs",
+        "pub fn first() {}\npub fn second() {}\npub fn third() {}\n",
+    );
+    let mod_diff = String::from_utf8_lossy(
+        &space_repo
+            .git(&[
+                "diff",
+                "--no-color",
+                "--unified=3",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                "HEAD",
+            ])
+            .stdout,
+    )
+    .into_owned();
+    assert!(
+        mod_diff.contains("--- a/src/my file.rs\t\n")
+            && mod_diff.contains("+++ b/src/my file.rs\t\n"),
+        "expected git diff to emit trailing separator tab on both --- and +++:\n{mod_diff}"
+    );
+    for (mode, out) in [
+        ("worktree", run_script(space_repo.path(), &["HEAD"])),
+        (
+            "stdin-standalone",
+            run_script_stdin(&["--stdin"], &mod_diff),
+        ),
+        (
+            "stdin-repo",
+            run_script_stdin_in(Some(space_repo.path()), &["--stdin"], &mod_diff),
+        ),
+    ] {
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "spaced file edit ({mode}) must exit 0; stdout={}, stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("1 non-test src/ lines added"),
+            "spaced file edit ({mode}): stdout={}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+}
+
+#[test]
+fn temp_repo_isolates_from_inherited_global_and_system_git_config() {
+    const CHILD_FLAG: &str = "ROUTEDIFF_LOC_DELTA_CONFIG_ISOLATION_CHILD";
+
+    if std::env::var_os(CHILD_FLAG).is_some() {
+        // Child process inherits hostile global and system Git config settings.
+        assert!(std::env::var_os("GIT_CONFIG_GLOBAL").is_some());
+        assert!(std::env::var_os("GIT_CONFIG_SYSTEM").is_some());
+
+        // Creating a TempRepo runs `git init` and `git commit`; if commit.gpgSign=true
+        // with gpg.program=false leaked from global or system config, this would fail.
+        let inner = TempRepo::new("config-isolation-inner");
+        inner.write_file(
+            "src/lib.rs",
+            "pub fn first() -> i32 { 1 }\n\npub fn second() -> i32 { 2 }\n",
+        );
+        inner.git(&["add", "src/lib.rs"]);
+        inner.git(&["commit", "-m", "add lib with blank line"]);
+
+        inner.write_file(
+            "src/lib.rs",
+            "pub fn first() -> i32 { 1 }\n\npub fn second() -> i32 { 2 }\n\npub fn third() -> i32 {\n    3\n}\n",
+        );
+
+        // Raw `git diff -U3` must keep the leading space on empty context lines (proving
+        // diff.suppressBlankEmpty=true did not leak) and keep standard a/ b/ prefixes
+        // (proving diff.noprefix=true did not leak).
+        let raw_diff = String::from_utf8(
+            inner
+                .git(&["diff", "--no-color", "--unified=3", "HEAD"])
+                .stdout,
+        )
+        .expect("UTF-8 diff");
+        assert!(
+            raw_diff.contains("diff --git a/src/lib.rs b/src/lib.rs\n"),
+            "global/system diff.noprefix leaked into TempRepo::git:\n{raw_diff}"
+        );
+        assert!(
+            raw_diff.contains("\n \n"),
+            "global/system diff.suppressBlankEmpty stripped empty context prefix:\n{raw_diff}"
+        );
+
+        let stdin_out = run_script_stdin_in(Some(inner.path()), &["--stdin"], &raw_diff);
+        assert_eq!(
+            stdin_out.status.code(),
+            Some(0),
+            "raw -U3 diff with blank context line must pass; stdout={}, stderr={}",
+            String::from_utf8_lossy(&stdin_out.stdout),
+            String::from_utf8_lossy(&stdin_out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&stdin_out.stdout).contains("3 non-test src/ lines added"),
+            "stdout={}",
+            String::from_utf8_lossy(&stdin_out.stdout)
+        );
+
+        let wt_out = run_script(inner.path(), &["HEAD"]);
+        assert_eq!(
+            wt_out.status.code(),
+            Some(0),
+            "worktree loc-delta must pass under hostile inherited config; stderr={}",
+            String::from_utf8_lossy(&wt_out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&wt_out.stdout).contains("3 non-test src/ lines added"),
+            "stdout={}",
+            String::from_utf8_lossy(&wt_out.stdout)
+        );
+
+        // Explicit configuration-error overrides must still override the isolated defaults.
+        let bad_cfg = inner.path().join("explicit-broken.gitconfig");
+        fs::write(&bad_cfg, "[broken\n").expect("write broken gitconfig");
+        let bad_cfg_str = bad_cfg.to_str().expect("UTF-8 path");
+        for env_key in ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"] {
+            let err_out = run_script_stdin_in_with_env(
+                Some(inner.path()),
+                &["--stdin"],
+                &raw_diff,
+                &[(env_key, bad_cfg_str)],
+            );
+            assert_eq!(
+                err_out.status.code(),
+                Some(2),
+                "explicit {env_key} override must fail closed (exit 2); stdout={}, stderr={}",
+                String::from_utf8_lossy(&err_out.stdout),
+                String::from_utf8_lossy(&err_out.stderr)
+            );
+        }
+        return;
+    }
+
+    let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let host_dir = std::env::temp_dir().join(format!(
+        "routediff-loc-delta-host-cfg-{}-{id}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&host_dir);
+    let home_dir = host_dir.join("home");
+    let xdg_dir = host_dir.join("xdg");
+    fs::create_dir_all(&home_dir).expect("create fake HOME");
+    fs::create_dir_all(xdg_dir.join("git")).expect("create fake XDG git dir");
+
+    let hostile_cfg = concat!(
+        "[diff]\n",
+        "\tsuppressBlankEmpty = true\n",
+        "\tnoprefix = true\n",
+        "[commit]\n",
+        "\tgpgSign = true\n",
+        "[gpg]\n",
+        "\tprogram = false\n",
+    );
+    let global_cfg = host_dir.join("global.gitconfig");
+    let system_cfg = host_dir.join("system.gitconfig");
+    fs::write(&global_cfg, hostile_cfg).expect("write hostile global gitconfig");
+    fs::write(&system_cfg, hostile_cfg).expect("write hostile system gitconfig");
+    fs::write(home_dir.join(".gitconfig"), hostile_cfg).expect("write hostile HOME/.gitconfig");
+    fs::write(xdg_dir.join("git/config"), hostile_cfg).expect("write hostile XDG git/config");
+
+    let exe = std::env::current_exe().expect("current test binary path");
+    let child = Command::new(exe)
+        .args([
+            "--exact",
+            "temp_repo_isolates_from_inherited_global_and_system_git_config",
+            "--nocapture",
+        ])
+        .env(CHILD_FLAG, "1")
+        .env("GIT_CONFIG_GLOBAL", &global_cfg)
+        .env("GIT_CONFIG_SYSTEM", &system_cfg)
+        .env("HOME", &home_dir)
+        .env("XDG_CONFIG_HOME", &xdg_dir)
+        .env_remove("GIT_CONFIG_NOSYSTEM")
+        .output()
+        .expect("spawn config-isolation child test");
+    let _ = fs::remove_dir_all(&host_dir);
+    assert!(
+        child.status.success(),
+        "config-isolation child test failed;\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&child.stdout),
+        String::from_utf8_lossy(&child.stderr)
     );
 }
