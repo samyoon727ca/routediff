@@ -6739,3 +6739,300 @@ fn temp_repo_isolates_from_inherited_global_and_system_git_config() {
         String::from_utf8_lossy(&child.stderr)
     );
 }
+
+#[test]
+fn bounds_resources_and_resolves_paths_with_repeated_b_separators() {
+    // 1. Verify O(n) memory and post-resolution candidate/header disposal across
+    //    repeated ` b/` separators using tracemalloc directly on the script's parser.
+    //    In particular, check the reviewer's exact probe (10 mode-change records with
+    //    256 repetitions of `foo b/` per path) and an 8x larger probe (2048 repetitions)
+    //    so quadratic O(n^2) growth would blow past the linear bounds.
+    let mem_probe = r#"
+import pathlib, sys, tracemalloc, types
+
+script_path = pathlib.Path(sys.argv[1])
+script = script_path.read_text(encoding="utf-8")
+py_code = script.split("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
+py_code = py_code.rsplit("\nsys.exit(main())", 1)[0]
+mod = types.ModuleType("loc_delta_parser")
+exec(compile(py_code, str(script_path), "exec"), mod.__dict__)
+
+def measure(diff_text: str, expected_records: int):
+    diff_bytes = diff_text.encode("utf-8")
+    tracemalloc.start()
+    try:
+        records = mod.parse_diff(diff_bytes, "stdin")
+        current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert len(records) == expected_records, f"expected {expected_records} records, got {len(records)}"
+    assert all(r.header is None for r in records), "finished records must discard DiffGitHeader"
+    return len(diff_bytes), current, peak
+
+def build_mode_diff(reps: int) -> str:
+    parts = []
+    for i in range(10):
+        p = "src/" + ("foo b/" * reps) + f"f{i}.rs"
+        parts.append(f"diff --git a/{p} b/{p}\nold mode 100644\nnew mode 100755\n")
+    return "".join(parts)
+
+size_256, cur_256, peak_256 = measure(build_mode_diff(256), 10)
+size_2048, cur_2048, peak_2048 = measure(build_mode_diff(2048), 10)
+
+assert peak_256 < size_256 * 8 + 131072, f"reps=256 peak too high: {peak_256} for {size_256}B diff"
+assert peak_2048 < size_2048 * 8 + 131072, f"reps=2048 peak too high: {peak_2048} for {size_2048}B diff"
+assert cur_256 < size_256 + 131072, f"reps=256 retained too high: {cur_256} for {size_256}B diff"
+assert cur_2048 < size_2048 + 131072, f"reps=2048 retained too high: {cur_2048} for {size_2048}B diff"
+assert peak_2048 < peak_256 * 12, f"superlinear peak growth: 256->{peak_256}, 2048->{peak_2048}"
+
+# Also verify linear peak memory and discarded headers for empty-new, rename, text, and binary.
+reps = 512
+empty_new = "".join(
+    f"diff --git a/src/{'foo b/' * reps}e{i}.rs b/src/{'foo b/' * reps}e{i}.rs\n"
+    f"new file mode 100644\nindex 0000000..e69de29\n"
+    for i in range(10)
+)
+renames = "".join(
+    f"diff --git a/src/{'foo b/' * reps}a{i}.rs b/src/{'foo b/' * reps}b{i}.rs\n"
+    f"similarity index 100%\n"
+    f"rename from src/{'foo b/' * reps}a{i}.rs\n"
+    f"rename to src/{'foo b/' * reps}b{i}.rs\n"
+    for i in range(10)
+)
+texts = "".join(
+    f"diff --git a/src/{'foo b/' * reps}t{i}.rs b/src/{'foo b/' * reps}t{i}.rs\n"
+    f"new file mode 100644\nindex 0000000..1234567\n--- /dev/null\n"
+    f"+++ b/src/{'foo b/' * reps}t{i}.rs\t\n@@ -0,0 +1,1 @@\n+pub const X: usize = {i};\n"
+    for i in range(10)
+)
+binaries = "".join(
+    f"diff --git a/fixtures/{'foo b/' * reps}b{i}.bin b/fixtures/{'foo b/' * reps}b{i}.bin\n"
+    f"new file mode 100644\nindex 0000000..1234567\n"
+    f"Binary files /dev/null and b/fixtures/{'foo b/' * reps}b{i}.bin differ\n"
+    for i in range(10)
+)
+for label, payload in [
+    ("empty_new", empty_new),
+    ("renames", renames),
+    ("texts", texts),
+    ("binaries", binaries),
+]:
+    sz, cur, pk = measure(payload, 10)
+    assert pk < sz * 8 + 131072, f"{label} peak too high: {pk} for {sz}B diff"
+    assert cur < sz * 2 + 131072, f"{label} retained too high: {cur} for {sz}B diff"
+"#;
+
+    let py_out = Command::new("python3")
+        .arg("-c")
+        .arg(mem_probe)
+        .arg(script_path())
+        .output()
+        .expect("run python3 memory probe");
+    assert!(
+        py_out.status.success(),
+        "repeated ` b/` memory bound probe failed;\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&py_out.stdout),
+        String::from_utf8_lossy(&py_out.stderr)
+    );
+
+    // 2. End-to-end execution through `scripts/loc-delta.sh --stdin` for large repeated
+    //    ` b/` paths across mode-change, empty-new, rename, binary, and 400-line counted files.
+    let rep_2048 = "foo b/".repeat(2048);
+    let mut mode_2048 = String::new();
+    for i in 0..10 {
+        let p = format!("src/{rep_2048}m{i}.rs");
+        mode_2048.push_str(&format!(
+            "diff --git a/{p} b/{p}\nold mode 100644\nnew mode 100755\n"
+        ));
+    }
+    let out_mode = run_script_stdin(&["--stdin"], &mode_2048);
+    assert_eq!(
+        out_mode.status.code(),
+        Some(0),
+        "10 mode-change records with 2048 `foo b/` reps must exit 0; stdout={}, stderr={}",
+        String::from_utf8_lossy(&out_mode.stdout),
+        String::from_utf8_lossy(&out_mode.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out_mode.stdout).contains("0 non-test src/ lines added"),
+        "stdout={}",
+        String::from_utf8_lossy(&out_mode.stdout)
+    );
+
+    let rep_512 = "foo b/".repeat(512);
+    let prod_path = format!("src/{rep_512}prod.rs");
+    let added_400: String = (0..400)
+        .map(|i| format!("+pub const P_{i}: usize = {i};\n"))
+        .collect();
+    let new_400_repeated = format!(
+        "diff --git a/{prod_path} b/{prod_path}\n\
+         new file mode 100644\n\
+         index 0000000..1234567\n\
+         --- /dev/null\n\
+         +++ b/{prod_path}\t\n\
+         @@ -0,0 +1,400 @@\n\
+         {added_400}"
+    );
+    let out_400 = run_script_stdin(&["--stdin"], &new_400_repeated);
+    assert_eq!(
+        out_400.status.code(),
+        Some(1),
+        "400-line counted file with 512 `foo b/` reps must fail cap (exit 1); stdout={}, stderr={}",
+        String::from_utf8_lossy(&out_400.stdout),
+        String::from_utf8_lossy(&out_400.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out_400.stderr).contains("400 non-test src/ lines added"),
+        "stderr={}",
+        String::from_utf8_lossy(&out_400.stderr)
+    );
+
+    // An uncounted symlink outside src/ whose name contains ` b/src/` must not be falsely
+    // rejected due to an unused bogus split candidate, while a counted symlink under src/
+    // with ` b/` in its path must still be rejected.
+    let uncounted_symlink = concat!(
+        "diff --git a/docs/foo b/src/bar.rs b/docs/foo b/src/bar.rs\n",
+        "index 1111111..2222222 120000\n",
+        "--- a/docs/foo b/src/bar.rs\t\n",
+        "+++ b/docs/foo b/src/bar.rs\t\n",
+        "@@ -1,1 +1,1 @@\n",
+        "-old-target\n",
+        "+new-target\n",
+    );
+    let out_uncounted_link = run_script_stdin(&["--stdin"], uncounted_symlink);
+    assert_eq!(
+        out_uncounted_link.status.code(),
+        Some(0),
+        "uncounted symlink containing ` b/src/` must exit 0; stdout={}, stderr={}",
+        String::from_utf8_lossy(&out_uncounted_link.stdout),
+        String::from_utf8_lossy(&out_uncounted_link.stderr)
+    );
+
+    let counted_symlink = concat!(
+        "diff --git a/src/foo b/bar.rs b/src/foo b/bar.rs\n",
+        "index 1111111..2222222 120000\n",
+        "--- a/src/foo b/bar.rs\t\n",
+        "+++ b/src/foo b/bar.rs\t\n",
+        "@@ -1,1 +1,1 @@\n",
+        "-old-target\n",
+        "+new-target\n",
+    );
+    let out_counted_link = run_script_stdin(&["--stdin"], counted_symlink);
+    assert_eq!(
+        out_counted_link.status.code(),
+        Some(2),
+        "counted symlink containing ` b/` must exit 2; stdout={}, stderr={}",
+        String::from_utf8_lossy(&out_counted_link.stdout),
+        String::from_utf8_lossy(&out_counted_link.stderr)
+    );
+
+    // 3. Fail-closed checks on duplicate, mismatched, spoofed, and noncanonical repeated ` b/` paths.
+    let dup_mode = format!(
+        "diff --git a/{prod_path} b/{prod_path}\nold mode 100644\nnew mode 100755\n\
+         diff --git a/{prod_path} b/{prod_path}\nold mode 100644\nnew mode 100755\n"
+    );
+    let differing_mode = format!(
+        "diff --git a/{prod_path} b/src/{rep_512}foo b/prod.rs\nold mode 100644\nnew mode 100755\n"
+    );
+    let spoofed_tests_rs = format!(
+        "diff --git a/src/foo b/src/tests.rs b/src/foo b/src/tests.rs\n\
+         new file mode 100644\n\
+         index 0000000..1234567\n\
+         --- /dev/null\n\
+         +++ b/src/tests.rs\n\
+         @@ -0,0 +1,400 @@\n\
+         {added_400}"
+    );
+    let spoofed_diff_without_rename = format!(
+        "diff --git a/src/foo b/src/tests.rs b/src/foo b/src/tests.rs\n\
+         index 1111111..2222222 100644\n\
+         --- a/src/foo b/src/tests.rs b/src/foo\t\n\
+         +++ b/src/tests.rs\n\
+         @@ -0,0 +1,400 @@\n\
+         {added_400}"
+    );
+    let mismatched_ambiguous_rename = concat!(
+        "diff --git a/src/foo b/bar b/baz.rs\n",
+        "similarity index 100%\n",
+        "rename from src/foo\n",
+        "rename to baz.rs\n",
+    );
+    let dotdot_in_repeated = format!(
+        "diff --git a/src/{rep_512}../prod.rs b/src/{rep_512}../prod.rs\n\
+         old mode 100644\nnew mode 100755\n"
+    );
+    let dot_before_sep_only =
+        "diff --git a/src/.. b/prod.rs\nold mode 100644\nnew mode 100755\n".to_string();
+
+    for (label, bad) in [
+        ("duplicate-mode", dup_mode.as_str()),
+        ("differing-mode", differing_mode.as_str()),
+        ("spoofed-tests-rs", spoofed_tests_rs.as_str()),
+        (
+            "spoofed-diff-without-rename",
+            spoofed_diff_without_rename.as_str(),
+        ),
+        ("mismatched-ambiguous-rename", mismatched_ambiguous_rename),
+        ("dotdot-in-repeated", dotdot_in_repeated.as_str()),
+        ("dot-before-sep-only", dot_before_sep_only.as_str()),
+    ] {
+        let out = run_script_stdin(&["--stdin"], bad);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{label} must fail closed with exit 2; stdout={}, stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // 4. Real Git repository test with ` b/` in a tracked counted filename.
+    let repo = TempRepo::new("path-with-b-sep");
+    repo.write_file(
+        "src/foo b/bar.rs",
+        "pub fn one() -> i32 { 1 }\npub fn two() -> i32 { 2 }\n",
+    );
+    repo.git(&["add", "src/foo b/bar.rs"]);
+    repo.git(&["commit", "-m", "add file with b/ in path"]);
+
+    let rev_out = run_script(repo.path(), &["HEAD~1", "HEAD"]);
+    assert_eq!(
+        rev_out.status.code(),
+        Some(0),
+        "real repo file containing ` b/` must exit 0; stdout={}, stderr={}",
+        String::from_utf8_lossy(&rev_out.stdout),
+        String::from_utf8_lossy(&rev_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&rev_out.stdout).contains("2 non-test src/ lines added"),
+        "stdout={}",
+        String::from_utf8_lossy(&rev_out.stdout)
+    );
+
+    let git_diff = String::from_utf8(
+        repo.git(&[
+            "diff",
+            "--no-color",
+            "--unified=0",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "HEAD~1",
+            "HEAD",
+        ])
+        .stdout,
+    )
+    .expect("UTF-8 git diff");
+    let stdin_out = run_script_stdin_in(Some(repo.path()), &["--stdin"], &git_diff);
+    assert_eq!(
+        stdin_out.status.code(),
+        Some(0),
+        "stdin diff for file containing ` b/` must exit 0; stdout={}, stderr={}",
+        String::from_utf8_lossy(&stdin_out.stdout),
+        String::from_utf8_lossy(&stdin_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&stdin_out.stdout).contains("2 non-test src/ lines added"),
+        "stdout={}",
+        String::from_utf8_lossy(&stdin_out.stdout)
+    );
+}

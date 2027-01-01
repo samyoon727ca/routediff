@@ -248,6 +248,7 @@ RE_COPY_FROM = re.compile(r"^copy from (.+)$")
 RE_COPY_TO = re.compile(r"^copy to (.+)$")
 RE_INDEX = re.compile(r"^index ([0-9a-f]+)\.\.([0-9a-f]+)(?: ([0-7]{6}))?$")
 RE_HUNK = re.compile(r"^@@ -([0-9]+)(?:,([0-9]+))? \+([0-9]+)(?:,([0-9]+))? @@(?: .*)?$")
+RE_INVALID_GIT_PATH_CHAR = re.compile(r'[\x00-\x1f\x7f"\\]')
 
 
 class ParseError(Exception):
@@ -262,11 +263,7 @@ def fail(line_no: int, msg: str) -> None:
 
 
 def is_valid_git_path(path: str) -> bool:
-    if (
-        not path
-        or path.startswith("/")
-        or any(ord(c) < 0x20 or ord(c) == 0x7F or c in ('"', "\\") for c in path)
-    ):
+    if not path or path.startswith("/") or RE_INVALID_GIT_PATH_CHAR.search(path):
         return False
     return all(part not in ("", ".", "..") for part in path.split("/"))
 
@@ -559,32 +556,135 @@ def lex_rust_lines(raw_lines: List[bytes], complete: bool) -> Optional[List[bool
     return [lexer.feed_line(line) for line in lines]
 
 
-def parse_diff_git_header(line_no: int, line: str) -> List[Tuple[str, str]]:
+def is_valid_split_at(body: str, idx: int) -> bool:
+    """Return True iff splitting a segment-validated `diff --git a/<body>` body at
+    offset `idx` (where `body[idx : idx + 3] == " b/"`) yields valid git paths."""
+    if idx <= 0 or idx + 3 >= len(body) or body[idx : idx + 3] != " b/":
+        return False
+    prev = body[idx - 1]
+    if prev == "/":
+        return False
+    if prev == ".":
+        if idx == 1 or body[idx - 2] == "/":
+            return False
+        if body[idx - 2] == "." and (idx == 2 or body[idx - 3] == "/"):
+            return False
+    return True
+
+
+class DiffGitHeader:
+    """Compact linear-memory representation of `diff --git a/<body>`.
+
+    Ambiguous ` b/` splits are resolved lazily by offset into `body` using
+    subsequent headers or the unique same-path midpoint, avoiding O(n^2)
+    candidate copying and retention.
+    """
+
+    __slots__ = ("body", "resolved_idx")
+
+    def __init__(self, body: str, resolved_idx: Optional[int]) -> None:
+        self.body = body
+        self.resolved_idx = resolved_idx
+
+    def is_resolved(self) -> bool:
+        return self.resolved_idx is not None
+
+    def pair(self) -> Tuple[str, str]:
+        assert self.resolved_idx is not None
+        idx = self.resolved_idx
+        return (self.body[:idx], self.body[idx + 3 :])
+
+    def resolve_same_path(self) -> Optional[str]:
+        body = self.body
+        n = len(body)
+        if n < 5 or (n - 3) % 2 != 0:
+            return None
+        mid = (n - 3) // 2
+        if self.resolved_idx is not None and self.resolved_idx != mid:
+            return None
+        if not is_valid_split_at(body, mid):
+            return None
+        src = body[:mid]
+        if src != body[mid + 3 :]:
+            return None
+        self.resolved_idx = mid
+        return src
+
+    def resolve_src(self, path: str) -> bool:
+        body = self.body
+        idx = len(path)
+        if self.resolved_idx is not None and self.resolved_idx != idx:
+            return False
+        if not is_valid_split_at(body, idx):
+            return False
+        if not body.startswith(path):
+            return False
+        self.resolved_idx = idx
+        return True
+
+    def resolve_dst(self, path: str) -> bool:
+        body = self.body
+        idx = len(body) - len(path) - 3
+        if self.resolved_idx is not None and self.resolved_idx != idx:
+            return False
+        if not is_valid_split_at(body, idx):
+            return False
+        if not body.endswith(path):
+            return False
+        self.resolved_idx = idx
+        return True
+
+
+def parse_diff_git_header(line_no: int, line: str) -> DiffGitHeader:
     if not line.startswith("diff --git "):
         fail(line_no, f"malformed diff --git header (missing a/ or b/ prefix): {line}")
     rest = line[len("diff --git ") :]
     if not rest.startswith("a/"):
         fail(line_no, f"malformed diff --git header (missing a/ prefix): {line}")
-    candidates: List[Tuple[str, str]] = []
-    start = 2
-    while True:
-        idx = rest.find(" b/", start)
-        if idx == -1:
-            break
-        src = rest[2:idx]
-        dst = rest[idx + 3 :]
-        if is_valid_git_path(src) and is_valid_git_path(dst):
-            candidates.append((src, dst))
-        start = idx + 1
-    if not candidates:
+    body = rest[2:]
+    if not body or RE_INVALID_GIT_PATH_CHAR.search(body):
         fail(line_no, f"malformed or noncanonical diff --git header: {line}")
-    return candidates
+    # Single linear O(len(body)) pass validates all '/'-separated segments and
+    # checks whether a unique or ambiguous valid ` b/` split offset exists.
+    n = len(body)
+    first_valid_idx: Optional[int] = None
+    ambiguous = False
+    seg_start = 0
+    while True:
+        slash = body.find("/", seg_start)
+        seg_end = n if slash == -1 else slash
+        seg_len = seg_end - seg_start
+        if seg_len == 0:
+            fail(line_no, f"malformed or noncanonical diff --git header: {line}")
+        if seg_len == 1 and body[seg_start] == ".":
+            fail(line_no, f"malformed or noncanonical diff --git header: {line}")
+        if seg_len == 2 and body[seg_start:seg_end] == "..":
+            fail(line_no, f"malformed or noncanonical diff --git header: {line}")
+        if slash != -1 and seg_len >= 2 and body[slash - 2 : slash] == " b":
+            split_idx = slash - 2
+            prefix_len = split_idx - seg_start
+            is_valid_prefix = (
+                prefix_len > 0
+                and not (prefix_len == 1 and body[seg_start] == ".")
+                and not (prefix_len == 2 and body[seg_start:split_idx] == "..")
+            )
+            if is_valid_prefix and slash + 1 < n:
+                if first_valid_idx is None:
+                    first_valid_idx = split_idx
+                else:
+                    ambiguous = True
+        if slash == -1:
+            break
+        seg_start = slash + 1
+    if first_valid_idx is None:
+        fail(line_no, f"malformed or noncanonical diff --git header: {line}")
+    return DiffGitHeader(body, None if ambiguous else first_valid_idx)
 
 
 class FileRecord:
-    def __init__(self, start_line: int, candidates: List[Tuple[str, str]]) -> None:
+    def __init__(self, start_line: int, header: DiffGitHeader) -> None:
         self.start_line = start_line
-        self.candidates = candidates
+        self.header: Optional[DiffGitHeader] = header
         self.state = "FILE_HEADER"
         self.old_mode: Optional[str] = None
         self.new_mode: Optional[str] = None
@@ -734,12 +834,22 @@ def validate_extended_headers(line_no: int, rec: FileRecord) -> None:
                 f"copy into counted src/ path cannot be measured safely: {rec.copy_from} -> {rec.copy_to}",
             )
     eff_mode = rec.effective_dst_mode()
-    if (
-        eff_mode in ("120000", "160000")
-        and rec.deleted_file_mode is None
-        and any(is_counted_path(d) for _, d in rec.candidates)
-    ):
-        fail(line_no, f"unsupported special file mode {eff_mode} under counted src/ path")
+    if eff_mode in ("120000", "160000") and rec.deleted_file_mode is None:
+        assert rec.header is not None
+        if rec.header.is_resolved():
+            _, resolved_dst = rec.header.pair()
+            if is_counted_path(resolved_dst):
+                fail(
+                    line_no,
+                    f"unsupported special file mode {eff_mode} under counted src/ path",
+                )
+        elif rec.rename_from is None and rec.copy_from is None:
+            same_path = rec.header.resolve_same_path()
+            if same_path is not None and is_counted_path(same_path):
+                fail(
+                    line_no,
+                    f"unsupported special file mode {eff_mode} under counted src/ path",
+                )
 
 
 def consume_no_newline_marker(line_no: int, rec: FileRecord) -> None:
@@ -833,70 +943,77 @@ def match_binary_line(line_no: int, line: str, rec: FileRecord) -> Tuple[str, st
     if not (line.startswith(prefix) and line.endswith(suffix)):
         fail(line_no, f"malformed binary diff line: {line}")
     body = line[len(prefix) : -len(suffix)]
-    matched: List[Tuple[str, str]] = []
-    for s, d in rec.candidates:
-        # Creation
-        if (
-            body == f"/dev/null and b/{d}"
-            and s == d
-            and rec.deleted_file_mode is None
-            and rec.rename_from is None
-            and rec.copy_from is None
-            and rec.old_mode is None
-            and rec.similarity is None
-            and rec.dissimilarity is None
-            and rec.index_mode is None
-            and (
-                rec.index_old is None
-                or (
-                    is_all_zeros(rec.index_old)
-                    and rec.index_new is not None
-                    and not is_empty_blob_hash(rec.index_new, require_full=True)
-                )
+    assert rec.header is not None
+    if rec.rename_from is not None or rec.copy_from is not None:
+        if not rec.header.is_resolved():
+            fail(line_no, f"binary diff paths or metadata contradict diff headers: {line}")
+        s, d = rec.header.pair()
+    else:
+        same_path = rec.header.resolve_same_path()
+        if same_path is None:
+            fail(line_no, f"binary diff paths or metadata contradict diff headers: {line}")
+        s = d = same_path
+
+    # Creation
+    if (
+        body == f"/dev/null and b/{d}"
+        and s == d
+        and rec.deleted_file_mode is None
+        and rec.rename_from is None
+        and rec.copy_from is None
+        and rec.old_mode is None
+        and rec.similarity is None
+        and rec.dissimilarity is None
+        and rec.index_mode is None
+        and (
+            rec.index_old is None
+            or (
+                is_all_zeros(rec.index_old)
+                and rec.index_new is not None
+                and not is_empty_blob_hash(rec.index_new, require_full=True)
             )
-        ):
-            matched.append(("/dev/null", d))
-        # Deletion
-        elif (
-            body == f"a/{s} and /dev/null"
-            and s == d
-            and rec.new_file_mode is None
-            and rec.rename_from is None
-            and rec.copy_from is None
-            and rec.old_mode is None
-            and rec.similarity is None
-            and rec.dissimilarity is None
-            and rec.index_mode is None
-            and (
-                rec.index_new is None
-                or (
-                    is_all_zeros(rec.index_new)
-                    and rec.index_old is not None
-                    and not is_empty_blob_hash(rec.index_old, require_full=True)
-                )
+        )
+    ):
+        return ("/dev/null", d)
+    # Deletion
+    if (
+        body == f"a/{s} and /dev/null"
+        and s == d
+        and rec.new_file_mode is None
+        and rec.rename_from is None
+        and rec.copy_from is None
+        and rec.old_mode is None
+        and rec.similarity is None
+        and rec.dissimilarity is None
+        and rec.index_mode is None
+        and (
+            rec.index_new is None
+            or (
+                is_all_zeros(rec.index_new)
+                and rec.index_old is not None
+                and not is_empty_blob_hash(rec.index_old, require_full=True)
             )
-        ):
-            matched.append((s, "/dev/null"))
-        # Modification / rename / copy
-        elif (
-            body == f"a/{s} and b/{d}"
-            and rec.new_file_mode is None
-            and rec.deleted_file_mode is None
-            and rec.similarity != 100
-            and (
-                rec.index_old is None
-                or (
-                    not is_all_zeros(rec.index_old)
-                    and rec.index_new is not None
-                    and not is_all_zeros(rec.index_new)
-                )
+        )
+    ):
+        return (s, "/dev/null")
+    # Modification / rename / copy
+    if (
+        body == f"a/{s} and b/{d}"
+        and rec.new_file_mode is None
+        and rec.deleted_file_mode is None
+        and rec.similarity != 100
+        and (
+            rec.index_old is None
+            or (
+                not is_all_zeros(rec.index_old)
+                and rec.index_new is not None
+                and not is_all_zeros(rec.index_new)
             )
-            and (s == d or rec.rename_from is not None or rec.copy_from is not None)
-        ):
-            matched.append((s, d))
-    if len(matched) != 1:
-        fail(line_no, f"binary diff paths or metadata contradict diff headers: {line}")
-    return matched[0]
+        )
+        and (s == d or rec.rename_from is not None or rec.copy_from is not None)
+    ):
+        return (s, d)
+    fail(line_no, f"binary diff paths or metadata contradict diff headers: {line}")
 
 
 def finish_file(
@@ -957,6 +1074,7 @@ def finish_file(
             if rec.dst_path in seen_dsts:
                 fail(line_no, f"duplicate destination path in diff: {rec.dst_path}")
             seen_dsts.add(rec.dst_path)
+        rec.header = None
         records.append(rec)
         return
 
@@ -974,6 +1092,7 @@ def finish_file(
             if rec.dst_path in seen_dsts:
                 fail(line_no, f"duplicate destination path in diff: {rec.dst_path}")
             seen_dsts.add(rec.dst_path)
+        rec.header = None
         records.append(rec)
         return
 
@@ -981,7 +1100,27 @@ def finish_file(
         validate_extended_headers(line_no, rec)
         if rec.dissimilarity is not None:
             fail(line_no, "incomplete diff file record (dissimilarity index without patch)")
-        same_path_candidates = [(s, d) for s, d in rec.candidates if s == d]
+        assert rec.header is not None
+
+        is_pure_rename = (
+            rec.similarity == 100
+            and rec.rename_from is not None
+            and rec.rename_to is not None
+            and rec.rename_from != rec.rename_to
+            and rec.index_old is None
+            and rec.header.is_resolved()
+        )
+        is_pure_copy = (
+            rec.similarity == 100
+            and rec.copy_from is not None
+            and rec.copy_to is not None
+            and rec.copy_from != rec.copy_to
+            and rec.index_old is None
+            and rec.header.is_resolved()
+        )
+        same_path: Optional[str] = None
+        if not is_pure_rename and not is_pure_copy:
+            same_path = rec.header.resolve_same_path()
 
         is_mode_only = (
             rec.old_mode is not None
@@ -990,23 +1129,7 @@ def finish_file(
             and rec.index_old is None
             and rec.rename_from is None
             and rec.copy_from is None
-            and len(same_path_candidates) == 1
-        )
-        is_pure_rename = (
-            rec.similarity == 100
-            and rec.rename_from is not None
-            and rec.rename_to is not None
-            and rec.rename_from != rec.rename_to
-            and rec.index_old is None
-            and len(rec.candidates) == 1
-        )
-        is_pure_copy = (
-            rec.similarity == 100
-            and rec.copy_from is not None
-            and rec.copy_to is not None
-            and rec.copy_from != rec.copy_to
-            and rec.index_old is None
-            and len(rec.candidates) == 1
+            and same_path is not None
         )
         require_full = dst_mode != "stdin"
         is_empty_new = (
@@ -1015,7 +1138,7 @@ def finish_file(
             and rec.index_new is not None
             and is_all_zeros(rec.index_old)
             and is_empty_blob_hash(rec.index_new, require_full=require_full)
-            and len(same_path_candidates) == 1
+            and same_path is not None
         )
         is_empty_del = (
             rec.deleted_file_mode in REGULAR_GIT_MODES
@@ -1023,7 +1146,7 @@ def finish_file(
             and rec.index_new is not None
             and is_empty_blob_hash(rec.index_old, require_full=require_full)
             and is_all_zeros(rec.index_new)
-            and len(same_path_candidates) == 1
+            and same_path is not None
         )
         if is_mode_only or is_pure_rename or is_pure_copy or is_empty_new or is_empty_del:
             consumed_src = (
@@ -1031,7 +1154,7 @@ def finish_file(
                 if is_pure_rename
                 else None
                 if (is_pure_copy or is_empty_new)
-                else same_path_candidates[0][0]
+                else same_path
             )
             if consumed_src is not None:
                 if consumed_src in seen_srcs:
@@ -1043,11 +1166,13 @@ def finish_file(
                     if is_pure_rename
                     else rec.copy_to
                     if is_pure_copy
-                    else same_path_candidates[0][1]
+                    else same_path
                 )
+                assert meta_dst is not None
                 if meta_dst in seen_dsts:
                     fail(line_no, f"duplicate destination path in diff: {meta_dst}")
                 seen_dsts.add(meta_dst)
+            rec.header = None
             records.append(rec)
             return
         fail(line_no, "incomplete diff file record (missing patch or complete metadata-only change)")
@@ -1113,8 +1238,8 @@ def parse_diff(diff_bytes: bytes, dst_mode: str) -> List[FileRecord]:
                     fail(line_no, f"conflicting or duplicate new file mode header: {line}")
                 if m.group(1) not in VALID_GIT_MODES:
                     fail(line_no, f"unsupported new file mode header: {line}")
-                rec.candidates = [(s, d) for s, d in rec.candidates if s == d]
-                if not rec.candidates:
+                assert rec.header is not None
+                if rec.header.resolve_same_path() is None:
                     fail(line_no, f"new file mode contradicts differing diff --git paths: {line}")
                 rec.new_file_mode = m.group(1)
                 continue
@@ -1139,8 +1264,8 @@ def parse_diff(diff_bytes: bytes, dst_mode: str) -> List[FileRecord]:
                     fail(line_no, f"conflicting or duplicate deleted file mode header: {line}")
                 if m.group(1) not in VALID_GIT_MODES:
                     fail(line_no, f"unsupported deleted file mode header: {line}")
-                rec.candidates = [(s, d) for s, d in rec.candidates if s == d]
-                if not rec.candidates:
+                assert rec.header is not None
+                if rec.header.resolve_same_path() is None:
                     fail(line_no, f"deleted file mode contradicts differing diff --git paths: {line}")
                 rec.deleted_file_mode = m.group(1)
                 continue
@@ -1190,8 +1315,8 @@ def parse_diff(diff_bytes: bytes, dst_mode: str) -> List[FileRecord]:
                 ):
                     fail(line_no, f"conflicting or duplicate rename from header: {line}")
                 path = validate_git_path(line_no, m.group(1), "rename from")
-                rec.candidates = [(s, d) for s, d in rec.candidates if s == path]
-                if not rec.candidates:
+                assert rec.header is not None
+                if not rec.header.resolve_src(path):
                     fail(line_no, f"rename from contradicts diff --git header: {line}")
                 rec.rename_from = path
                 continue
@@ -1211,8 +1336,8 @@ def parse_diff(diff_bytes: bytes, dst_mode: str) -> List[FileRecord]:
                 ):
                     fail(line_no, f"conflicting or duplicate rename to header: {line}")
                 path = validate_git_path(line_no, m.group(1), "rename to")
-                rec.candidates = [(s, d) for s, d in rec.candidates if d == path]
-                if not rec.candidates:
+                assert rec.header is not None
+                if not rec.header.resolve_dst(path):
                     fail(line_no, f"rename to contradicts diff --git header: {line}")
                 rec.rename_to = path
                 continue
@@ -1232,8 +1357,8 @@ def parse_diff(diff_bytes: bytes, dst_mode: str) -> List[FileRecord]:
                 ):
                     fail(line_no, f"conflicting or duplicate copy from header: {line}")
                 path = validate_git_path(line_no, m.group(1), "copy from")
-                rec.candidates = [(s, d) for s, d in rec.candidates if s == path]
-                if not rec.candidates:
+                assert rec.header is not None
+                if not rec.header.resolve_src(path):
                     fail(line_no, f"copy from contradicts diff --git header: {line}")
                 rec.copy_from = path
                 continue
@@ -1253,8 +1378,8 @@ def parse_diff(diff_bytes: bytes, dst_mode: str) -> List[FileRecord]:
                 ):
                     fail(line_no, f"conflicting or duplicate copy to header: {line}")
                 path = validate_git_path(line_no, m.group(1), "copy to")
-                rec.candidates = [(s, d) for s, d in rec.candidates if d == path]
-                if not rec.candidates:
+                assert rec.header is not None
+                if not rec.header.resolve_dst(path):
                     fail(line_no, f"copy to contradicts diff --git header: {line}")
                 rec.copy_to = path
                 continue
@@ -1312,16 +1437,16 @@ def parse_diff(diff_bytes: bytes, dst_mode: str) -> List[FileRecord]:
                         rec.index_new, require_full=True
                     ):
                         fail(line_no, "new file with full empty-blob hash cannot have a text patch")
-                    rec.candidates = [(s, d) for s, d in rec.candidates if s == d]
-                    if not rec.candidates:
+                    assert rec.header is not None
+                    if rec.header.resolve_same_path() is None:
                         fail(line_no, f"--- /dev/null contradicts differing diff --git paths: {line}")
                     rec.src_path = "/dev/null"
                 elif src_hdr.startswith("a/") and len(src_hdr) > 2:
                     if rec.new_file_mode is not None:
                         fail(line_no, f"new file mode requires --- /dev/null, got: {line}")
                     src_p = validate_git_path(line_no, src_hdr[2:], "--- header")
-                    rec.candidates = [(s, d) for s, d in rec.candidates if s == src_p]
-                    if not rec.candidates:
+                    assert rec.header is not None
+                    if not rec.header.resolve_src(src_p):
                         fail(line_no, f"--- source path contradicts diff --git header: {line}")
                     rec.src_path = src_p
                 else:
@@ -1332,6 +1457,7 @@ def parse_diff(diff_bytes: bytes, dst_mode: str) -> List[FileRecord]:
             if line.startswith("Binary files ") and line.endswith(" differ"):
                 validate_extended_headers(line_no, rec)
                 bin_src, bin_dst = match_binary_line(line_no, line, rec)
+                rec.header = None
                 rec.src_path = bin_src
                 if bin_dst == "/dev/null":
                     rec.dst_path = "/dev/null"
@@ -1381,9 +1507,10 @@ def parse_diff(diff_bytes: bytes, dst_mode: str) -> List[FileRecord]:
                     rec.index_old, require_full=True
                 ):
                     fail(line_no, "deleted file with full empty-blob hash cannot have a text patch")
-                rec.candidates = [(s, d) for s, d in rec.candidates if s == d]
-                if len(rec.candidates) != 1:
+                assert rec.header is not None
+                if rec.header.resolve_same_path() is None:
                     fail(line_no, f"+++ /dev/null contradicts diff --git header: {line}")
+                rec.header = None
                 rec.dst_path = "/dev/null"
                 rec.dst_deleted = True
                 rec.counted = False
@@ -1391,12 +1518,13 @@ def parse_diff(diff_bytes: bytes, dst_mode: str) -> List[FileRecord]:
                 if rec.deleted_file_mode is not None:
                     fail(line_no, f"deleted file mode requires +++ /dev/null, got: {line}")
                 dst_p = validate_git_path(line_no, dst_hdr[2:], "+++ header")
-                rec.candidates = [(s, d) for s, d in rec.candidates if d == dst_p]
-                if len(rec.candidates) != 1:
+                assert rec.header is not None
+                if not rec.header.resolve_dst(dst_p):
                     fail(line_no, f"+++ destination path contradicts diff --git header: {line}")
-                hdr_src, hdr_dst = rec.candidates[0]
+                hdr_src, hdr_dst = rec.header.pair()
                 if hdr_src != hdr_dst and rec.rename_from is None and rec.copy_from is None:
                     fail(line_no, "diff --git paths differ without rename or copy headers")
+                rec.header = None
                 rec.dst_path = dst_p
                 rec.dst_deleted = False
                 rec.counted = is_counted_path(dst_p)
