@@ -282,22 +282,129 @@ fn inventory_parses_args_and_fails_closed_stub() {
         })
     );
 
+    let old = TempTargetDir::new("inv-old");
+    let new = TempTargetDir::new("inv-new");
+    fs::write(
+        old.0.join("ingress.yaml"),
+        "apiVersion: networking.k8s.io/v1\nkind: Ingress\n",
+    )
+    .expect("write old fixture");
+    fs::write(
+        new.0.join("gateway.yaml"),
+        "apiVersion: gateway.networking.k8s.io/v1\nkind: Gateway\n",
+    )
+    .expect("write new fixture");
+    let old_s = old.0.to_str().expect("UTF-8 temp dir");
+    let new_s = new.0.to_str().expect("UTF-8 temp dir");
+
     let gw64 = format!("infra/{}", "a".repeat(64));
     for args in [
-        &["inventory", "old", "new"][..],
-        &["inventory", "old", "new", "--gateway", "default/gw"][..],
-        &["inventory", "--gateway=default/gw", "old", "new"][..],
-        &["inventory", "old", "new", "--gateway", &gw64][..],
+        &["inventory", old_s, new_s][..],
+        &["inventory", old_s, new_s, "--gateway", "default/gw"][..],
+        &["inventory", "--gateway=default/gw", old_s, new_s][..],
+        &["inventory", old_s, new_s, "--gateway", &gw64][..],
     ] {
         let out = routediff_bin().args(args).output().expect("spawn");
         assert_eq!(
             out.status.code(),
             Some(ExitCode::Incomplete.code() as i32),
-            "expected non-zero incomplete stub exit for {args:?}"
+            "expected non-zero incomplete stub exit for {args:?}, stderr={}",
+            String::from_utf8_lossy(&out.stderr)
         );
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(stderr.contains("UNIMPLEMENTED"), "stderr={stderr}");
         assert!(stderr.contains("inventory"), "stderr={stderr}");
+    }
+}
+
+#[test]
+fn inventory_loads_dirs_and_exits_64_with_spans_on_input_errors() {
+    let valid = TempTargetDir::new("inv-valid");
+    fs::write(valid.0.join("ok.yaml"), "kind: Service\n").expect("write ok.yaml");
+    let valid_s = valid.0.to_str().unwrap();
+
+    // 1. Missing OLD_DIR / NEW_DIR exits 64 naming the missing path
+    let missing = valid.0.join("does-not-exist");
+    let missing_s = missing.to_str().unwrap();
+    for args in [
+        ["inventory", missing_s, valid_s],
+        ["inventory", valid_s, missing_s],
+    ] {
+        let out = routediff_bin().args(args).output().expect("spawn");
+        assert_eq!(out.status.code(), Some(64));
+        assert!(out.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("INPUT_IO_ERROR"), "stderr={stderr}");
+        assert!(stderr.contains("does-not-exist"), "stderr={stderr}");
+    }
+
+    // 2. Malformed YAML in OLD_DIR reports exact file, doc_index, line, and byte offsets
+    let bad_yaml = TempTargetDir::new("inv-bad-yaml");
+    fs::write(
+        bad_yaml.0.join("broken.yaml"),
+        "---\n---\n# café →\nkey: @bad\n",
+    )
+    .expect("write broken.yaml");
+    let out = routediff_bin()
+        .args(["inventory", bad_yaml.0.to_str().unwrap(), valid_s])
+        .output()
+        .expect("spawn");
+    assert_eq!(out.status.code(), Some(64));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("YAML_PARSE_ERROR"), "stderr={stderr}");
+    assert!(
+        stderr.contains("at broken.yaml:4 (doc 1, bytes 25..26)"),
+        "stderr={stderr}"
+    );
+
+    // 3. Invalid UTF-8 in NEW_DIR reports INVALID_UTF8 with exact line and bytes
+    let bad_utf8 = TempTargetDir::new("inv-bad-utf8");
+    fs::write(bad_utf8.0.join("raw.yaml"), b"a: 1\nb: \xff\n").expect("write raw.yaml");
+    let out = routediff_bin()
+        .args(["inventory", valid_s, bad_utf8.0.to_str().unwrap()])
+        .output()
+        .expect("spawn");
+    assert_eq!(out.status.code(), Some(64));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("INVALID_UTF8"), "stderr={stderr}");
+    assert!(
+        stderr.contains("at raw.yaml:2 (doc 0, bytes 8..9)"),
+        "stderr={stderr}"
+    );
+
+    // 4. Collection alias in NEW_DIR exits 64 citing exact alias span
+    let bad_alias = TempTargetDir::new("inv-bad-alias");
+    fs::write(
+        bad_alias.0.join("alias.yaml"),
+        "base: &b\n  k: 1\nuse: *b\n",
+    )
+    .expect("write alias.yaml");
+    let out = routediff_bin()
+        .args(["inventory", valid_s, bad_alias.0.to_str().unwrap()])
+        .output()
+        .expect("spawn");
+    assert_eq!(out.status.code(), Some(64));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("YAML_COLLECTION_ALIAS"), "stderr={stderr}");
+    assert!(
+        stderr.contains("at alias.yaml:3 (doc 0, bytes 21..23)"),
+        "stderr={stderr}"
+    );
+
+    // 5. Symlink inside OLD_DIR fails closed with exit 64
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let sym_dir = TempTargetDir::new("inv-sym");
+        symlink(valid.0.join("ok.yaml"), sym_dir.0.join("escape.yaml")).expect("create symlink");
+        let out = routediff_bin()
+            .args(["inventory", sym_dir.0.to_str().unwrap(), valid_s])
+            .output()
+            .expect("spawn");
+        assert_eq!(out.status.code(), Some(64));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("SYMLINK_REJECTED"), "stderr={stderr}");
+        assert!(stderr.contains("escape.yaml"), "stderr={stderr}");
     }
 }
 

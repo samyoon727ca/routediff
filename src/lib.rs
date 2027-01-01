@@ -1,6 +1,7 @@
 //! [Council] RouteDiff — replay-verified request diffs for ingress-nginx → Gateway API migrations
 
 pub mod model;
+pub mod yaml;
 
 use std::ffi::OsString;
 use std::io::Write;
@@ -127,9 +128,11 @@ fn stub(cmd: &str, slice: &str) -> Result<(), Diagnostic> {
     ))
 }
 
-/// Fail-closed stub for `routediff inventory` until slices `1a-i-b` and `1a-ii`.
-pub fn run_inventory(_args: &InventoryArgs) -> Result<(), Diagnostic> {
-    stub("inventory", "1a-i-b/1a-ii")
+/// Loads and validates `OLD_DIR` and `NEW_DIR` via [`yaml::load_dir`], then fails closed until slice `1a-ii`.
+pub fn run_inventory(args: &InventoryArgs) -> Result<(), Diagnostic> {
+    let _old_docs = yaml::load_dir(&args.old_dir)?;
+    let _new_docs = yaml::load_dir(&args.new_dir)?;
+    stub("inventory", "1a-ii")
 }
 
 /// Executes the CLI against `args`, writing output to `stdout`/`stderr` and returning an I9 [`ExitCode`].
