@@ -6823,6 +6823,7 @@ for label, payload in [
 "#;
 
     let py_out = Command::new("python3")
+        .arg("-I")
         .arg("-c")
         .arg(mem_probe)
         .arg(script_path())
