@@ -13,14 +13,43 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
-  test:
+  check:
     # Private repos: setting the CI_RUNS_ON variable to foreman-ci runs this on Foreman's host (docs/local-ci.md).
     runs-on: ${{ vars.CI_RUNS_ON || 'ubuntu-latest' }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy, rustfmt
-      - run: cargo fmt --check
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test
+      - name: Check formatting
+        run: cargo fmt --check
+      - name: Run clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Run tests
+        run: cargo test --locked
+      - name: Verify build-info reports zero active mutations
+        run: |
+          build_info="$(cargo run --locked -- --build-info)"
+          printf '%s\n' "$build_info"
+          printf '%s\n' "$build_info" | grep -qx 'mutations: none'
+          release_info="$(cargo run --release --locked -- --build-info)"
+          printf '%s\n' "$release_info"
+          printf '%s\n' "$release_info" | grep -qx 'mutations: none'
+      - name: Enforce non-test src/ line cap
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_BASE_SHA" ]; then
+            base="$(git merge-base "$PR_BASE_SHA" HEAD)"
+            ./scripts/loc-delta.sh "$base" HEAD
+          elif [ -n "$PUSH_BEFORE_SHA" ] && [ "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${PUSH_BEFORE_SHA}^{commit}" 2>/dev/null; then
+            ./scripts/loc-delta.sh "$PUSH_BEFORE_SHA" HEAD
+          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+            ./scripts/loc-delta.sh HEAD~1 HEAD
+          else
+            ./scripts/loc-delta.sh "$(git hash-object -t tree /dev/null)" HEAD
+          fi
