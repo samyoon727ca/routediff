@@ -1,6 +1,7 @@
 //! [Council] RouteDiff — replay-verified request diffs for ingress-nginx → Gateway API migrations
 
 pub mod model;
+pub mod yaml;
 
 use std::ffi::OsString;
 use std::io::Write;
